@@ -5,6 +5,33 @@
  */
 import { parseReadProofMode, type ReadProofMode } from "./routes/read-proof.js";
 import { participantId } from "./participant-router.js";
+import { COVALIDATED_HOSTING_UIDS } from "./covalidation-pinned.js";
+
+/** One co-validating participant. It exposes only POST /v2/parties/external/allocate. */
+export interface CovalidatorHost {
+  /** Participant uid `<name>::1220<64 hex>`, no PAR:: prefix. */
+  uid: string;
+  /** Base URL of its co-hosting proxy (https). */
+  url: string;
+  /** Identity provider the allocation names on that participant. */
+  idp: string;
+}
+
+export interface CovalidationConfig {
+  hosts: CovalidatorHost[];
+  /** Always 2 (the one form agent wallets accept). */
+  threshold: number;
+  /** How long finalize waits for our own participant to see the party active.
+   *  At most COVALIDATION_MAX_ACTIVATION_TIMEOUT_MS: the whole finalize must
+   *  end inside the wallet's 120 s client timeout. */
+  activationTimeoutMs: number;
+  /** Our own participant's uid (CANTON_FACILITATOR_MEMBER_ID without PAR::):
+   *  the third host. */
+  ownUid: string;
+  /** The co-hosts' own OIDC client. Required: our node-2 token (a
+   *  ParticipantAdmin user's) is never sent to other operators. */
+  oidc: { tokenEndpoint: string; clientId: string; clientSecret: string; audience: string };
+}
 
 export interface FacilitatorConfig {
   port: number;
@@ -271,6 +298,10 @@ export interface FacilitatorConfig {
   /** Allocations per 24h for one network (an IPv4 address, an IPv6 /64)
    *  without a trusted key. Default 20. `0` disables. */
   walletOnboardDailyMaxPerIp: number;
+  /** Refuse anonymous wallet onboarding from GitHub Actions runner ranges
+   *  (api.github.com/meta, reloaded daily). A trusted key still passes.
+   *  CANTON_X402_WALLET_ONBOARD_BLOCK_GITHUB_ACTIONS=true. Default off. */
+  walletOnboardBlockGithubActions: boolean;
   /** Part of walletOnboardDailyMax for callers with a trusted key, so accounts
    *  gathered on the hosted MCP cannot take the whole day either. Default:
    *  three quarters of walletOnboardDailyMax. `0` disables. */
@@ -450,6 +481,13 @@ export interface FacilitatorConfig {
    * `secondaryParticipant`. Unset: new wallets are hosted on the primary only.
    */
   onboardCoHostParticipantUid: string | undefined;
+  /**
+   * Co-validated onboarding (`CANTON_X402_COVALIDATORS`): new wallets whose
+   * wallet asks for it ("covalidation-v1") are hosted on this participant plus
+   * exactly two others, confirmation threshold 2. Unset: nothing changes.
+   * Incompatible with `onboardCoHostParticipantUid`.
+   */
+  covalidation: CovalidationConfig | undefined;
   /**
    * Protocol version new wallets' topology is serialized for
    * (`CANTON_X402_ONBOARD_TOPOLOGY_PV`). Default 36: the v30 format agent
@@ -827,6 +865,128 @@ function positiveIntEnv(name: string, raw: string | undefined, fallback: number)
   return n;
 }
 
+const PARTICIPANT_UID_RE = /^[^:\s]+::1220[0-9a-f]{64}$/;
+/** The hosting form agent wallets accept: our participant + two co-hosts, threshold 2. */
+const COVALIDATION_HOST_COUNT = 2;
+const COVALIDATION_THRESHOLD = 2;
+const COVALIDATION_DEFAULT_ACTIVATION_TIMEOUT_MS = 60_000;
+/** Co-host allocate (20 s) + our allocate (20 s) + this must stay under the
+ *  wallet's 120 s relay timeout, with room for the wallet's own overhead. */
+const COVALIDATION_MAX_ACTIVATION_TIMEOUT_MS = 60_000;
+
+/**
+ * CANTON_X402_COVALIDATORS and its companions. Unset: undefined and every
+ * other CANTON_X402_COVALIDATION_* variable is ignored (a switch-off must not
+ * stop the relay starting). Set: anything the wallet would refuse is refused
+ * here, so a misconfigured relay never starts.
+ */
+function parseCovalidation(coHostUid: string | undefined, network: string): CovalidationConfig | undefined {
+  const raw = (process.env.CANTON_X402_COVALIDATORS ?? "").trim();
+  if (raw === "") return undefined;
+  if (coHostUid) {
+    throw new Error(
+      "CANTON_X402_COVALIDATORS and CANTON_X402_ONBOARD_CO_HOST_UID are different hosting forms: set only one"
+    );
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new Error("CANTON_X402_COVALIDATORS must be a JSON list of {uid,url,idp}");
+  }
+  if (!Array.isArray(parsed) || parsed.length !== COVALIDATION_HOST_COUNT) {
+    throw new Error(
+      `CANTON_X402_COVALIDATORS must list exactly ${COVALIDATION_HOST_COUNT} co-hosts (agent wallets accept only our participant plus two)`
+    );
+  }
+  if (network !== "canton:mainnet") {
+    throw new Error(
+      `CANTON_X402_COVALIDATORS: the pinned co-validated hosting is a MainNet set, CANTON_NETWORK is ${network}`
+    );
+  }
+  const memberId = process.env.CANTON_FACILITATOR_MEMBER_ID;
+  if (!memberId) {
+    throw new Error(
+      "CANTON_X402_COVALIDATORS needs CANTON_FACILITATOR_MEMBER_ID (PAR::<our participant uid>): " +
+        "our participant is the third host and must be the pinned one"
+    );
+  }
+  const ownUid = memberId.replace(/^PAR::/, "");
+  const seen = new Set<string>();
+  const hosts = parsed.map((h: unknown, i): CovalidatorHost => {
+    const o = (h ?? {}) as Record<string, unknown>;
+    const at = `CANTON_X402_COVALIDATORS[${i}]`;
+    if (typeof o.uid !== "string" || !PARTICIPANT_UID_RE.test(o.uid)) {
+      throw new Error(`${at}.uid must be a participant uid <name>::1220<64 hex> (no PAR:: prefix)`);
+    }
+    if (ownUid !== undefined && o.uid === ownUid) {
+      throw new Error(`${at}.uid names the participant this facilitator runs on (CANTON_FACILITATOR_MEMBER_ID)`);
+    }
+    if (seen.has(o.uid)) throw new Error(`${at}.uid is listed twice`);
+    seen.add(o.uid);
+    let url: URL;
+    try {
+      url = new URL(String(o.url));
+    } catch {
+      throw new Error(`${at}.url must be an https URL`);
+    }
+    if (url.protocol !== "https:") throw new Error(`${at}.url must be an https URL`);
+    if (typeof o.idp !== "string" || o.idp.trim() === "") {
+      throw new Error(`${at}.idp (identity provider id on that participant) is required`);
+    }
+    return { uid: o.uid, url: url.toString().replace(/\/+$/, ""), idp: o.idp.trim() };
+  });
+  const hostSet = [ownUid, ...hosts.map((h) => h.uid)].sort();
+  const pinnedSet = [...COVALIDATED_HOSTING_UIDS].sort();
+  if (hostSet.length !== pinnedSet.length || hostSet.some((u, i) => u !== pinnedSet[i])) {
+    throw new Error(
+      "CANTON_X402_COVALIDATORS plus our own participant (CANTON_FACILITATOR_MEMBER_ID) must be exactly " +
+        `the set agent wallets pin: ${pinnedSet.join(", ")}; got ${hostSet.join(", ")}`
+    );
+  }
+  const thresholdRaw = (process.env.CANTON_X402_COVALIDATION_THRESHOLD ?? "").trim();
+  if (thresholdRaw !== "" && thresholdRaw !== String(COVALIDATION_THRESHOLD)) {
+    throw new Error(
+      `CANTON_X402_COVALIDATION_THRESHOLD must be ${COVALIDATION_THRESHOLD} (the only threshold agent wallets accept), got "${thresholdRaw}"`
+    );
+  }
+  const timeoutRaw = (process.env.CANTON_X402_COVALIDATION_ACTIVATION_TIMEOUT_MS ?? "").trim();
+  const activationTimeoutMs =
+    timeoutRaw === "" ? COVALIDATION_DEFAULT_ACTIVATION_TIMEOUT_MS : Number(timeoutRaw);
+  if (
+    !Number.isInteger(activationTimeoutMs) ||
+    activationTimeoutMs <= 0 ||
+    activationTimeoutMs > COVALIDATION_MAX_ACTIVATION_TIMEOUT_MS
+  ) {
+    throw new Error(
+      `CANTON_X402_COVALIDATION_ACTIVATION_TIMEOUT_MS must be a positive integer up to ${COVALIDATION_MAX_ACTIVATION_TIMEOUT_MS} ` +
+        "(the whole finalize has to end inside the wallet's 120 s timeout)"
+    );
+  }
+  const oidcEnv = {
+    tokenEndpoint: process.env.CANTON_X402_COVALIDATION_OIDC_TOKEN_ENDPOINT?.trim(),
+    clientId: process.env.CANTON_X402_COVALIDATION_OIDC_CLIENT_ID?.trim(),
+    clientSecret: process.env.CANTON_X402_COVALIDATION_OIDC_CLIENT_SECRET?.trim(),
+    audience: process.env.CANTON_X402_COVALIDATION_OIDC_AUDIENCE?.trim(),
+  };
+  const setCount = Object.values(oidcEnv).filter((v) => v).length;
+  // The node-2 token is a ParticipantAdmin user's. A co-host needs only a
+  // subject it knows (the identity provider), which may have no user on node 2.
+  if (setCount !== 4) {
+    throw new Error(
+      "CANTON_X402_COVALIDATORS needs its own OIDC client: set CANTON_X402_COVALIDATION_OIDC_TOKEN_ENDPOINT, " +
+        "_CLIENT_ID, _CLIENT_SECRET and _AUDIENCE (all four). Our node-2 token is never sent to other operators."
+    );
+  }
+  return {
+    hosts,
+    threshold: COVALIDATION_THRESHOLD,
+    activationTimeoutMs,
+    ownUid,
+    oidc: oidcEnv as CovalidationConfig["oidc"],
+  };
+}
+
 export function loadConfig(): FacilitatorConfig {
   const network = required("CANTON_NETWORK");
   if (
@@ -902,6 +1062,16 @@ export function loadConfig(): FacilitatorConfig {
         "it needs CANTON_SECONDARY_PARTICIPANT_URL"
     );
   }
+  if (coHostUid && network === "canton:mainnet") {
+    // The two-host threshold-1 form: agent-wallet 2.12 refuses it on MainNet (only the
+    // pinned trio or one node alone), so every new wallet would fail to onboard.
+    console.warn(
+      JSON.stringify({
+        level: "warn",
+        msg: "CANTON_X402_ONBOARD_CO_HOST_UID builds a two-host threshold-1 hosting that agent-wallet 2.12 refuses on MainNet; unset it",
+      })
+    );
+  }
   if (coHostUid) {
     // Every onboarding would fail on a malformed uid, and on the primary's own
     // uid (left set after the swap) the co-host allocation lands on a
@@ -919,6 +1089,8 @@ export function loadConfig(): FacilitatorConfig {
       );
     }
   }
+
+  const covalidation = parseCovalidation(coHostUid, network);
   if (secondaryUrl && process.env.CANTON_PARTICIPANT_URL &&
       participantId(secondaryUrl) === participantId(process.env.CANTON_PARTICIPANT_URL)) {
     // A settle records the participant by URL; two names for one URL make
@@ -1254,6 +1426,8 @@ export function loadConfig(): FacilitatorConfig {
       process.env.CANTON_X402_WALLET_ONBOARD_DAILY_MAX_PER_IP,
       20
     ),
+    walletOnboardBlockGithubActions:
+      process.env.CANTON_X402_WALLET_ONBOARD_BLOCK_GITHUB_ACTIONS === "true",
     walletOnboardDailyMaxTrusted: numericEnv(
       process.env.CANTON_X402_WALLET_ONBOARD_DAILY_MAX_TRUSTED,
       Math.floor(numericEnv(process.env.CANTON_X402_WALLET_ONBOARD_DAILY_MAX, 200) * 0.75)
@@ -1380,6 +1554,7 @@ export function loadConfig(): FacilitatorConfig {
     oidcScope: process.env.OIDC_SCOPE,
     ledgerApiAudience: process.env.LEDGER_API_AUDIENCE,
     onboardCoHostParticipantUid: coHostUid,
+    covalidation,
     onboardTopologyProtocolVersion: (() => {
       const raw = (process.env.CANTON_X402_ONBOARD_TOPOLOGY_PV ?? "").trim();
       if (raw === "") return 36;

@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { loadConfig, parseTrustProxy } from "./config.js";
 
 /**
@@ -55,6 +55,13 @@ const OPTIONAL = [
   "CANTON_SECONDARY_OIDC_CLIENT_SECRET",
   "CANTON_SECONDARY_LEDGER_API_AUDIENCE",
   "CANTON_X402_ONBOARD_CO_HOST_UID",
+  "CANTON_X402_COVALIDATORS",
+  "CANTON_X402_COVALIDATION_THRESHOLD",
+  "CANTON_X402_COVALIDATION_ACTIVATION_TIMEOUT_MS",
+  "CANTON_X402_COVALIDATION_OIDC_TOKEN_ENDPOINT",
+  "CANTON_X402_COVALIDATION_OIDC_CLIENT_ID",
+  "CANTON_X402_COVALIDATION_OIDC_CLIENT_SECRET",
+  "CANTON_X402_COVALIDATION_OIDC_AUDIENCE",
   "CANTON_X402_ONBOARD_TOPOLOGY_PV",
   "CANTON_GRANT_PARTY_RIGHTS",
   "CANTON_SECONDARY_GRANT_PARTY_RIGHTS",
@@ -172,6 +179,25 @@ describe("loadConfig", () => {
     expect(loadConfig().onboardCoHostParticipantUid).toBe(NODE2_UID);
   });
 
+  it("warns at start when the two-host co-host form is set on MainNet (agent-wallet 2.12 refuses it there)", () => {
+    minimal();
+    process.env.CANTON_NETWORK = "canton:mainnet";
+    process.env.CANTON_SECONDARY_PARTICIPANT_URL = "http://node2:7575";
+    process.env.CANTON_SECONDARY_USER_ID = "node2-user";
+    process.env.CANTON_X402_ONBOARD_CO_HOST_UID = NODE2_UID;
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      loadConfig();
+      expect(warn.mock.calls.some((c) => /CANTON_X402_ONBOARD_CO_HOST_UID.*refuses on MainNet/.test(String(c[0])))).toBe(true);
+      warn.mockClear();
+      process.env.CANTON_NETWORK = "canton:devnet";
+      loadConfig();
+      expect(warn.mock.calls.some((c) => /refuses on MainNet/.test(String(c[0])))).toBe(false);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   it("refuses a co-host uid every onboarding would fail on: PAR:: prefix, or the primary's own", () => {
     minimal();
     process.env.CANTON_SECONDARY_PARTICIPANT_URL = "http://node2:7575";
@@ -181,6 +207,141 @@ describe("loadConfig", () => {
     process.env.CANTON_X402_ONBOARD_CO_HOST_UID = NODE2_UID;
     process.env.CANTON_FACILITATOR_MEMBER_ID = `PAR::${NODE2_UID}`;
     expect(() => loadConfig()).toThrow(/must be the secondary/);
+  });
+
+  describe("co-validated onboarding", () => {
+    // The three uids agent wallets pin: ours (node 2) and the two co-hosts.
+    const OWN = "FTP-validator-2::1220da867ceb28e1531ebfbea9ca9b25f75be06755999f48f0ec4b96f4174e3cd133";
+    const NJ = "nodejumper-main-1::122013e01068556122b6878a6ca33508f36127fbb59ca0b8d1706f7d5ddab6f1ca04";
+    const QA = "qasara-validator-1::1220632cdae7977b01e0024d6310a32003bb67a6215cbdfffc6bbc8791be2382f0e0";
+    const hosts = (over: Array<Record<string, unknown>> = []) => [
+      { uid: NJ, url: "https://cohost-a.example.com", idp: "ftp", ...over[0] },
+      { uid: QA, url: "https://cohost-b.example.com/", idp: "ftp", ...over[1] },
+    ];
+    const set = (list: unknown) => {
+      process.env.CANTON_X402_COVALIDATORS = JSON.stringify(list);
+    };
+    const oidc = () => {
+      process.env.CANTON_X402_COVALIDATION_OIDC_TOKEN_ENDPOINT = "https://idp/token";
+      process.env.CANTON_X402_COVALIDATION_OIDC_CLIENT_ID = "c";
+      process.env.CANTON_X402_COVALIDATION_OIDC_CLIENT_SECRET = "s";
+      process.env.CANTON_X402_COVALIDATION_OIDC_AUDIENCE = "aud";
+    };
+    /** A valid prod setup; tests then break one thing. */
+    const prod = () => {
+      minimal();
+      process.env.CANTON_NETWORK = "canton:mainnet";
+      process.env.CANTON_FACILITATOR_MEMBER_ID = `PAR::${OWN}`;
+      set(hosts());
+      oidc();
+    };
+
+    it("off without CANTON_X402_COVALIDATORS, and its companions are then ignored", () => {
+      minimal();
+      expect(loadConfig().covalidation).toBeUndefined();
+      process.env.CANTON_X402_COVALIDATION_THRESHOLD = "7";
+      process.env.CANTON_X402_COVALIDATION_ACTIVATION_TIMEOUT_MS = "abc";
+      process.env.CANTON_X402_COVALIDATION_OIDC_CLIENT_ID = "half";
+      expect(loadConfig().covalidation).toBeUndefined();
+    });
+
+    it("reads two co-hosts, threshold 2, the default 60 s activation timeout and its own OIDC client", () => {
+      prod();
+      process.env.CANTON_X402_COVALIDATION_THRESHOLD = "2";
+      const c = loadConfig().covalidation!;
+      expect(c.hosts).toEqual([
+        { uid: NJ, url: "https://cohost-a.example.com", idp: "ftp" },
+        { uid: QA, url: "https://cohost-b.example.com", idp: "ftp" },
+      ]);
+      expect(c).toMatchObject({ threshold: 2, activationTimeoutMs: 60_000, ownUid: OWN });
+      expect(c.oidc).toEqual({ tokenEndpoint: "https://idp/token", clientId: "c", clientSecret: "s", audience: "aud" });
+      process.env.CANTON_X402_COVALIDATION_ACTIVATION_TIMEOUT_MS = "30000";
+      expect(loadConfig().covalidation!.activationTimeoutMs).toBe(30_000);
+    });
+
+    it("refuses to start without its own OIDC client, whole: the node-2 token is never sent to other operators", () => {
+      prod();
+      for (const k of ["TOKEN_ENDPOINT", "CLIENT_ID", "CLIENT_SECRET", "AUDIENCE"]) {
+        const saved = process.env[`CANTON_X402_COVALIDATION_OIDC_${k}`];
+        delete process.env[`CANTON_X402_COVALIDATION_OIDC_${k}`];
+        expect(() => loadConfig(), k).toThrow(/own OIDC client/);
+        process.env[`CANTON_X402_COVALIDATION_OIDC_${k}`] = saved;
+      }
+      process.env.CANTON_X402_COVALIDATION_ALLOW_PRIMARY_TOKEN = "true"; // the old escape hatch is gone
+      for (const k of ["TOKEN_ENDPOINT", "CLIENT_ID", "CLIENT_SECRET", "AUDIENCE"]) {
+        delete process.env[`CANTON_X402_COVALIDATION_OIDC_${k}`];
+      }
+      expect(() => loadConfig()).toThrow(/own OIDC client/);
+      delete process.env.CANTON_X402_COVALIDATION_ALLOW_PRIMARY_TOKEN;
+    });
+
+    it.each([
+      ["not JSON", "nope", /JSON list/],
+      ["one co-host", JSON.stringify(hosts().slice(0, 1)), /exactly 2/],
+      ["three co-hosts", JSON.stringify([...hosts(), hosts()[0]]), /exactly 2/],
+      ["a bad uid", JSON.stringify(hosts([{ uid: "PAR::" + NJ }])), /uid must be/],
+      ["a short fingerprint", JSON.stringify(hosts([{ uid: "x::1220abcd" }])), /uid must be/],
+      ["a duplicate", JSON.stringify(hosts([{}, { uid: NJ }])), /listed twice/],
+      ["an http URL", JSON.stringify(hosts([{ url: "http://co-host.example" }])), /https/],
+      ["no URL", JSON.stringify(hosts([{ url: undefined }])), /https/],
+      ["no idp", JSON.stringify(hosts([{ idp: "" }])), /idp/],
+    ])("refuses %s", (_name, raw, re) => {
+      prod();
+      process.env.CANTON_X402_COVALIDATORS = raw;
+      expect(() => loadConfig()).toThrow(re);
+    });
+
+    it("refuses a co-host that is not in the set agent wallets pin", () => {
+      prod();
+      set(hosts([{}, { uid: "other-validator::1220" + "77".repeat(32) }]));
+      expect(() => loadConfig()).toThrow(/exactly\s+the set agent wallets pin/);
+    });
+
+    it("refuses when our own uid is not the pinned one, or is missing", () => {
+      prod();
+      process.env.CANTON_FACILITATOR_MEMBER_ID = "PAR::FTP-validator-1::1220" + "11".repeat(32);
+      expect(() => loadConfig()).toThrow(/exactly\s+the set agent wallets pin/);
+      delete process.env.CANTON_FACILITATOR_MEMBER_ID;
+      expect(() => loadConfig()).toThrow(/CANTON_FACILITATOR_MEMBER_ID/);
+    });
+
+    it("is a MainNet form: refused on devnet and testnet", () => {
+      for (const net of ["canton:devnet", "canton:testnet"]) {
+        prod();
+        process.env.CANTON_NETWORK = net;
+        expect(() => loadConfig(), net).toThrow(/MainNet/);
+      }
+    });
+
+    it("refuses any threshold but 2", () => {
+      prod();
+      for (const t of ["1", "3", "two"]) {
+        process.env.CANTON_X402_COVALIDATION_THRESHOLD = t;
+        expect(() => loadConfig(), t).toThrow(/THRESHOLD must be 2/);
+      }
+    });
+
+    it("refuses a bad activation timeout, or one that would outlast the wallet's 120 s", () => {
+      prod();
+      for (const t of ["0", "-5", "1.5", "soon", "60001", "90000"]) {
+        process.env.CANTON_X402_COVALIDATION_ACTIVATION_TIMEOUT_MS = t;
+        expect(() => loadConfig(), t).toThrow(/ACTIVATION_TIMEOUT_MS/);
+      }
+    });
+
+    it("refuses a co-host that is the participant this facilitator runs on", () => {
+      prod();
+      process.env.CANTON_FACILITATOR_MEMBER_ID = `PAR::${QA}`;
+      expect(() => loadConfig()).toThrow(/CANTON_FACILITATOR_MEMBER_ID/);
+    });
+
+    it("is incompatible with the one-co-host form", () => {
+      prod();
+      process.env.CANTON_SECONDARY_PARTICIPANT_URL = "http://node2:7575";
+      process.env.CANTON_SECONDARY_USER_ID = "node2-user";
+      process.env.CANTON_X402_ONBOARD_CO_HOST_UID = "FTP-validator-2::1220" + "da".repeat(32);
+      expect(() => loadConfig()).toThrow(/set only one/);
+    });
   });
 
   it("new wallets' topology is pinned to PV 36 unless told otherwise", () => {

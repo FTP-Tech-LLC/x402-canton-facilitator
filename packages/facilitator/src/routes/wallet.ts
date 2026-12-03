@@ -23,11 +23,13 @@ import type {
 } from "@ftptech/x402-canton-ledger";
 import {
   MAX_TRANSFER_INPUTS_AMULET,
+  cantonErrorId,
+  ED25519_WIRE_CONSTANTS,
   MAX_TRANSFER_INPUTS_REGISTRY,
   isAcsLimitExceeded,
   queryActiveContractsBounded,
 } from "@ftptech/x402-canton-ledger";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, createPublicKey, randomUUID, verify as cryptoVerify } from "node:crypto";
 import {
   createCircuitBreaker,
   createSlidingWindowLimiter,
@@ -36,6 +38,7 @@ import {
   type CircuitBreakerConfig,
 } from "../rate-limit.js";
 import { clientIp, hasTrustedKey, ipBucket, timingSafeEqualStr } from "./common.js";
+import { createGithubActionsBlock, type IpRangeBlock } from "../github-actions-block.js";
 import {
   parseTradecraftUpdatesQuery,
   summarizeTradecraftPage,
@@ -50,10 +53,38 @@ import type { FaucetClaimStore } from "../db/faucet-store.js";
 import type { FacilitatorMetrics } from "../metrics.js";
 import type { ReadProofGuard } from "./read-proof.js";
 import { COOLDOWN_WAIT_SLACK_MS, ScanBudgetRefusedError, type ScanBudget } from "../scan-budget.js";
+import {
+  ACTIVATION_GET_TIMEOUT_MS,
+  ACTIVATION_POLL_MS,
+  CoHostBreaker,
+  COVALIDATION_ALLOCATE_TIMEOUT_MS,
+  COVALIDATION_RETRY_AFTER_S,
+  COVALIDATION_TOTAL_BUDGET_MS,
+  CovalidationPendingError,
+  hostLabel,
+  canonicalSignatureBase64,
+  FINALIZE_RETRY_PER_IP_PER_MIN,
+  isAlreadyAllocated,
+  isHostLevelFailure,
+  isTransientError,
+  onboardingBundleKey,
+  checkPartyRound,
+  PartyCharges,
+  recordPartyRound,
+  type PartyCharge,
+  type RoundDenied,
+  RoundBudget,
+  StagedBundles,
+  STAGED_BUNDLE_MAX_ATTEMPTS,
+  withinSlice,
+} from "./covalidation.js";
 
 /** Longest Scan cooldown a pay/prepare read off the payment path waits out once
  *  (the same as Rule 7's). */
 const PAY_PREPARE_COOLDOWN_WAIT_MS = 2_000;
+/** How long a finalize looks for a party our participant says already exists. */
+const PARTY_LOOK_MS = 10_000;
+
 
 /** Extra attempts for a starter grant to a party allocated moments ago (2.5 s
  *  apart, ~20 s in all): long enough for a new party to reach the synchronizer. */
@@ -131,6 +162,12 @@ export interface WalletRelayServices {
   /** Allocations per 24h for one network (an IPv4 address, an IPv6 /64)
    *  without a trusted key. Absent: 20. `<= 0` disables. */
   onboardDailyMaxPerIp?: number;
+  /** Refuse onboarding without a trusted key from GitHub Actions runner
+   *  ranges, loaded from api.github.com/meta (github-actions-block.ts). */
+  onboardBlockGithubActions?: boolean;
+  /** The range block itself, injected by tests; otherwise built from
+   *  `onboardBlockGithubActions`. */
+  onboardIpBlock?: IpRangeBlock;
   /** Per-caller cap on onboard/prepare and onboard/finalize per minute, each.
    *  Absent: `submitRateMaxPerKey`, as before. `<= 0` disables. */
   onboardRateMaxPerIp?: number;
@@ -234,6 +271,39 @@ export interface WalletRelayServices {
         grantRetryMs?: number | undefined;
         /** false: our user there holds any-party rights; grant nothing. */
         grantPartyRights?: boolean | undefined;
+      }
+    | undefined;
+  /** Co-validated onboarding: our participant plus these co-hosts confirm,
+   *  threshold 2. The co-host proxies take only POST /v2/parties/external/allocate,
+   *  so there is no rights grant and no party lookup on them. Absent: off. */
+  covalidation?:
+    | {
+        hosts: Array<{
+          uid: string;
+          idp: string;
+          client: { allocateExternalParty(body: never, opts: { timeoutMs: number }): Promise<{ partyId: string }> };
+        }>;
+        threshold: number;
+        activationTimeoutMs: number;
+        /** What a wallet must send in `capabilities` for this host set (R9). */
+        capability: string;
+        /** The co-host breaker (tests inject; default: a fresh one). */
+        breaker?: CoHostBreaker | undefined;
+        /** Gap between activation checks (default 1.5 s; tests shorten it). */
+        activationPollMs?: number | undefined;
+        /** Longest one allocate call may take (default 20 s; tests shorten it). */
+        allocateTimeoutMs?: number | undefined;
+        /** Rounds one party may have in a sliding hour (default 30) and the least time between two (default 5 s). */
+        partyRoundsPerHour?: number | undefined;
+        roundSpacingMs?: number | undefined;
+        /** Of the rounds a minute, how many only trusted callers may use (default 5). */
+        roundsReservedForTrusted?: number | undefined;
+        /** How long to look for a party our participant says exists (default 10 s; tests shorten it). */
+        partyLookMs?: number | undefined;
+        /** Co-host allocate rounds a minute, in all (default 20; tests lower it). */
+        roundsPerMinute?: number | undefined;
+        /** Budget of the whole finalize (default 100 s; tests shorten it). */
+        totalBudgetMs?: number | undefined;
       }
     | undefined;
   /** false: our user on the primary holds any-party rights (CanReadAsAnyParty +
@@ -517,6 +587,28 @@ export async function registerWalletRoutes(
   }
 
   const isTrusted = (req: FastifyRequest): boolean => hasTrustedKey(req, svc.trustedKeys);
+
+  // Wallet farms run on GitHub-hosted runners (see github-actions-block.ts).
+  // Allocating a wallet (onboard/finalize) without a trusted key from those
+  // ranges is refused before any limiter is charged, so a farm cannot use up
+  // the day's anonymous share. onboard/prepare stays open: it allocates
+  // nothing, and `import` (a wallet restore) needs only it.
+  const runnerBlock: IpRangeBlock | undefined =
+    svc.onboardIpBlock ??
+    (svc.onboardBlockGithubActions ? createGithubActionsBlock({ log: app.log }) : undefined);
+  if (runnerBlock) app.addHook("onClose", async () => runnerBlock.stop());
+  const refuseRunner = (req: FastifyRequest, reply: FastifyReply): boolean => {
+    if (!runnerBlock || isTrusted(req)) return false;
+    const ip = clientIp(req);
+    if (!runnerBlock.has(ip)) return false;
+    req.log.warn({ network: ipBucket(ip) }, "wallet relay: onboarding from a GitHub Actions runner refused");
+    reply.code(403).send({
+      error:
+        "new wallets cannot be created from this network: it is in the cloud ranges GitHub Actions uses. " +
+        "Create the wallet from another network, use the hosted MCP at https://pay.ftptech.xyz/mcp, or ask FTP for an API key",
+    });
+    return true;
+  };
 
   // Shared API-key gate. Returns true if the request may proceed.
   const authed = (req: FastifyRequest, reply: FastifyReply): boolean => {
@@ -1146,18 +1238,306 @@ export async function registerWalletRoutes(
     }
   });
 
+  /** Bundles prepared for co-validation (party + whether limits were charged).
+   *  A finalize naming a bundle we never prepared is not forwarded to the co-hosts. */
+  const stagedBundles = new StagedBundles();
+  const coHostBreaker = svc.covalidation?.breaker ?? new CoHostBreaker();
+  const partyCharges = new PartyCharges();
+  const roundBudget = new RoundBudget(svc.covalidation?.roundsPerMinute, svc.covalidation?.roundsReservedForTrusted);
+  /** Parties with a co-validated finalize in flight: one at a time per party. */
+  const inFlight = new Set<string>();
+  /** A party's next round has to wait (its spacing) or is over its hour's cap. */
+  class RoundDeniedError extends Error {
+    constructor(readonly denied: RoundDenied) {
+      super(`the party's next round is not allowed yet (${denied.status})`);
+      this.name = "RoundDeniedError";
+    }
+  }
+
+  /** The party is hosted on another participant than ours: ours says it already
+   *  exists but it never becomes local here. Final, and nobody's host failure. */
+  class PartyHostedElsewhereError extends Error {
+    constructor(party: string) {
+      super(`party ${party} is hosted elsewhere`);
+      this.name = "PartyHostedElsewhereError";
+    }
+  }
+
+  /** An allocation that Canton says is already done (a repeat of a finalize that
+   *  did work, but whose answer was lost) is not an error and not yet an answer
+   *  we can give: say "pending", and the wallet's next send asks the status. */
+  const allocateOrPending = async <T,>(call: () => Promise<T>): Promise<T> => {
+    try {
+      return await call();
+    } catch (err) {
+      if (isAlreadyAllocated(err)) throw new CovalidationPendingError("the party is already allocated; the wallet checks its status");
+      throw err;
+    }
+  };
+
+  /** The staged key's own signature over exactly the staged multiHash, in one
+   *  canonical object the relay builds itself; undefined when anything differs. */
+  const verifyStagedSignature = (
+    staged: { fingerprint: string; publicKeyDer: Buffer; multiHash: string },
+    sigs: unknown[]
+  ): { format: string; signature: string; signingAlgorithmSpec: string; signedBy: string } | undefined => {
+    if (sigs.length !== 1) return undefined;
+    const s = sigs[0] as Record<string, unknown>;
+    if (
+      s.signedBy !== staged.fingerprint ||
+      s.format !== ED25519_WIRE_CONSTANTS.signatureFormat ||
+      s.signingAlgorithmSpec !== ED25519_WIRE_CONSTANTS.signingAlgorithmSpec ||
+      canonicalSignatureBase64(s.signature) === undefined
+    ) {
+      return undefined;
+    }
+    const wire = canonicalSignatureBase64(s.signature)!; // what is forwarded: our re-encoding
+    try {
+      const key = createPublicKey({ key: staged.publicKeyDer, format: "der", type: "spki" });
+      const ok = cryptoVerify(null, Buffer.from(staged.multiHash, "base64"), key, Buffer.from(wire, "base64"));
+      return ok
+        ? {
+            format: ED25519_WIRE_CONSTANTS.signatureFormat,
+            signature: wire,
+            signingAlgorithmSpec: ED25519_WIRE_CONSTANTS.signingAlgorithmSpec,
+            signedBy: staged.fingerprint,
+          }
+        : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  const cvOutcome = (outcome: string, host?: string): void => {
+    svc.metrics?.recordCovalidation?.(outcome, host);
+  };
+
+  /** A co-host refused for good (a definite 4xx): the answer names the host by
+   *  label only, never what the partner said. */
+  class CovalidationHostError extends Error {
+    constructor(readonly host: string) {
+      super(`co-host ${host} refused the allocation`);
+      this.name = "CovalidationHostError";
+    }
+  }
+
+  /**
+   * Allocate on every co-host in parallel; all must accept. A co-host that
+   * already holds these exact transactions (a retried finalize) counts as
+   * accepted. Every attempt is awaited before judging. Transient failures
+   * (timeout, network, 5xx, 408, 429) make the whole step "pending"; a
+   * definite refusal is final. What the partner said goes to our log only.
+   */
+  const allocateOnCovalidators = async (
+    hosts: NonNullable<WalletRelayServices["covalidation"]>["hosts"],
+    allocation: { synchronizer: string; onboardingTransactions: Array<{ transaction: string }>; multiHashSignatures: unknown[] },
+    sliceMs: number,
+    log: FastifyBaseLogger,
+    party: string
+  ): Promise<void> => {
+    const results = await Promise.allSettled(
+      hosts.map((h) =>
+        withinSlice(
+          h.client.allocateExternalParty({ ...allocation, identityProviderId: h.idp } as never, { timeoutMs: sliceMs }),
+          sliceMs,
+          `co-host ${hostLabel(h.uid)}`
+        )
+      )
+    );
+    let final: string | undefined;
+    let anyFailed = false;
+    let hostLevel = false;
+    for (const [i, res] of results.entries()) {
+      if (res.status !== "rejected" || isAlreadyAllocated(res.reason)) continue;
+      anyFailed = true;
+      const label = hostLabel(hosts[i]!.uid);
+      const transient = isTransientError(res.reason);
+      const partnerText = (res.reason as { responseBody?: unknown }).responseBody;
+      log.error(
+        {
+          coHost: label,
+          coHostUid: hosts[i]!.uid,
+          party,
+          cantonErrorId: cantonErrorId(res.reason),
+          transient,
+          err: res.reason instanceof Error ? res.reason.message : String(res.reason),
+          partnerText: typeof partnerText === "string" ? partnerText.slice(0, 300) : undefined,
+        },
+        "onboard/finalize: co-host allocate failed"
+      );
+      cvOutcome("host_error", label);
+      svc.metrics?.recordRelayError("onboard/finalize:co-host-allocate", "server");
+      if (!transient) final ??= label;
+      hostLevel ||= isHostLevelFailure(res.reason);
+    }
+    if (anyFailed) {
+      // Only a failure that says the HOST is unhealthy feeds the breaker; a 400
+      // or 409 judges the request and must not let anyone switch co-validation off.
+      if (hostLevel) countHostFailure(log, party);
+      if (final !== undefined) throw new CovalidationHostError(final);
+      throw new CovalidationPendingError("a co-host did not answer in time");
+    }
+  };
+
+  /** One host-level failure for the breaker; logs and counts when it opens. */
+  const countHostFailure = (log: FastifyBaseLogger, party: string): void => {
+    if (coHostBreaker.recordFailure()) {
+      log.error({ party }, "covalidation: 3 co-host failures in a row, co-validation is not offered for 10 minutes");
+      cvOutcome("breaker_open");
+    }
+  };
+
+  /** Our participant. When it already holds the fully authorized party (a
+   *  retry), the staged party id is the answer: it is never read from text. */
+  const allocateOnNode2 = async (
+    allocation: Parameters<WalletRelayServices["client"]["allocateExternalParty"]>[0],
+    stagedParty: string,
+    sliceMs: number,
+    charge: { node2Allocated: boolean },
+    budgetEnd: number,
+    lookMs: number
+  ): Promise<{ partyId: string; fresh: boolean }> => {
+    try {
+      const out = await withinSlice(svc.client.allocateExternalParty(allocation), sliceMs, "our participant");
+      charge.node2Allocated = true;
+      return { ...out, fresh: true };
+    } catch (err) {
+      if (isAlreadyAllocated(err)) {
+        // Ours from an earlier finalize here: the retry's usual case.
+        if (charge.node2Allocated) return { partyId: stagedParty, fresh: false };
+        // Never allocated by us: it must turn up as local on our participant within a
+        // short look (a lost answer, a restart), or it lives elsewhere.
+        const seen = await settleLook(stagedParty, Math.min(lookMs, budgetEnd - Date.now()));
+        if (seen === "local") return { partyId: stagedParty, fresh: false };
+        // Never a final answer from a failed read.
+        if (seen === "error") throw new CovalidationPendingError("could not read the party on our participant");
+        throw new PartyHostedElsewhereError(stagedParty);
+      }
+      if (isTransientError(err)) {
+        cvOutcome("node2_error");
+        throw err instanceof CovalidationPendingError ? err : new CovalidationPendingError("our participant failed transiently");
+      }
+      cvOutcome("node2_error");
+      throw err;
+    }
+  };
+
+  /** One read of the party on our participant. "error": the read failed or timed
+   *  out, which says nothing about the party. "absent": not listed (Canton may not
+   *  list known non-local parties at all, so that can mean either). */
+  type PartyLook = "local" | "nonlocal" | "absent" | "error";
+  const lookParty = async (party: string, ms: number): Promise<PartyLook> => {
+    if (ms <= 0) return "error";
+    try {
+      const d = await withinSlice(svc.client.getPartyDetails(party), Math.min(ACTIVATION_GET_TIMEOUT_MS, ms), "party look");
+      return d === undefined ? "absent" : d.isLocal === true ? "local" : "nonlocal";
+    } catch {
+      return "error";
+    }
+  };
+
+  /** Look until the party is local or `ms` is up. Returns the last answer; "error"
+   *  only when no read ever succeeded, so a failing read never reads as "elsewhere". */
+  const settleLook = async (party: string, ms: number): Promise<PartyLook> => {
+    const deadline = Date.now() + Math.max(0, ms);
+    let last: PartyLook = "error";
+    for (;;) {
+      const seen = await lookParty(party, deadline - Date.now());
+      if (seen === "local") return seen;
+      if (seen !== "error") last = seen;
+      if (Date.now() + 500 > deadline) return last;
+      await new Promise((res) => setTimeout(res, 500));
+    }
+  };
+
+  /** A co-validated party hosts on three participants and is local on ours only
+   *  once all have consented, so wait until our participant says so. */
+  const awaitActivation = async (
+    party: string,
+    timeoutMs: number,
+    pollMs: number,
+    budgetEnd: number,
+    log: FastifyBaseLogger,
+    countBreaker: boolean
+  ): Promise<void> => {
+    const deadline = Math.min(Date.now() + timeoutMs, budgetEnd);
+    let lastErr: unknown;
+    for (;;) {
+      try {
+        const look = Math.min(ACTIVATION_GET_TIMEOUT_MS, deadline - Date.now());
+        if (look > 0 && (await withinSlice(svc.client.getPartyDetails(party), look, "activation look"))?.isLocal === true) return;
+      } catch (e) {
+        // A failed or slow look is not "inactive": keep trying until the deadline.
+        lastErr = e;
+      }
+      if (Date.now() + pollMs > deadline) {
+        log.error(
+          {
+            party,
+            hosts: svc.covalidation?.hosts.map((h) => hostLabel(h.uid)),
+            timeoutMs,
+            lastErr: lastErr instanceof Error ? lastErr.message : lastErr === undefined ? undefined : String(lastErr),
+          },
+          "onboard/finalize: co-validated party not active in time"
+        );
+        cvOutcome("activation_timeout");
+        // A party that never activates is a host-level failure, but only when OUR allocate
+        // was fresh in this finalize; otherwise it may live somewhere we do not control.
+        if (countBreaker) countHostFailure(log, party);
+        throw new CovalidationPendingError(`party ${party} not active on our participant after ${timeoutMs} ms`);
+      }
+      await new Promise((res) => setTimeout(res, pollMs));
+    }
+  };
+
+  // ── Onboard: is this party active on our participant? ──
+  // Lets a wallet that lost the answer to a finalize find out whether its
+  // onboarding finished. Read-only; the party is public ledger data.
+  app.get<{ Querystring: { party?: string } }>("/v1/wallet/onboard/status", async (req, reply) => {
+    if (!authed(req, reply)) return;
+    if (!onboardAllowed(req, reply, "onboard/status", ipCap(req, 120))) return;
+    const party = req.query?.party;
+    if (typeof party !== "string" || !/^[^:\s]+::1220[0-9a-f]{64}$/.test(party)) {
+      return reply.code(400).send({ error: "party required/malformed" });
+    }
+    try {
+      const d = await svc.client.getPartyDetails(party);
+      return reply.send({ party, active: d?.isLocal === true });
+    } catch (err) {
+      return relayError(reply, "onboard/status", err);
+    }
+  });
+
   // ── Onboard: generate the topology for a new external party ──
   app.post<{
     Body: {
       publicKey: { format: string; keyData: string; keySpec: string };
       partyHint: string;
+      /** What the wallet understands; `covalidation-v1:<hash of the host set>` = the 3-host form. */
+      capabilities?: unknown;
     };
   }>("/v1/wallet/onboard/prepare", async (req, reply) => {
     if (!authed(req, reply)) return;
     if (!onboardAllowed(req, reply, "onboard/prepare", onboardIpCap(req))) return;
-    const { publicKey, partyHint } = req.body ?? ({} as never);
+    const { publicKey, partyHint, capabilities } = req.body ?? ({} as never);
     if (!publicKey?.keyData || !partyHint) {
       return reply.code(400).send({ error: "publicKey and partyHint required" });
+    }
+    // Co-validated hosting only for a wallet that says it can check it.
+    // Only the wallet's own key format: the relay must be able to check its signature
+    // before it spends anything on the co-hosts. Any other format gets the single host.
+    const walletKey =
+      publicKey.format === ED25519_WIRE_CONSTANTS.publicKeyFormat && publicKey.keySpec === ED25519_WIRE_CONSTANTS.keySpec;
+    let covalidated =
+      svc.covalidation !== undefined &&
+      walletKey &&
+      Array.isArray(capabilities) &&
+      capabilities.includes(svc.covalidation.capability);
+    if (covalidated && coHostBreaker.isOpen()) {
+      // Co-hosts failed 3 times in a row: the normal single-host topology,
+      // not an error. Bundles already staged keep finalizing.
+      req.log.warn("onboard/prepare: co-host breaker open, offering the single-host topology");
+      cvOutcome("breaker_open");
+      covalidated = false;
     }
     try {
       const r = await svc.client.generateExternalPartyTopology({
@@ -1167,9 +1547,14 @@ export async function registerWalletRoutes(
         localParticipantObservationOnly: false,
         // Co-hosted: both participants confirm and either one is enough
         // (threshold 1). The wallet signs threshold 1 and refuses more.
-        ...(svc.onboardCoHost
-          ? { otherConfirmingParticipantUids: [svc.onboardCoHost.participantUid], confirmationThreshold: 1 }
-          : { confirmationThreshold: 0 }),
+        ...(covalidated && svc.covalidation
+          ? {
+              otherConfirmingParticipantUids: svc.covalidation.hosts.map((h) => h.uid),
+              confirmationThreshold: svc.covalidation.threshold,
+            }
+          : svc.onboardCoHost
+            ? { otherConfirmingParticipantUids: [svc.onboardCoHost.participantUid], confirmationThreshold: 1 }
+            : { confirmationThreshold: 0 }),
         // Pinned so the wallet gets a topology format it can check: after a
         // protocol upgrade the participant's default moves the party's keys
         // to a field older wallets refuse to sign.
@@ -1181,6 +1566,14 @@ export async function registerWalletRoutes(
       // key's fingerprint). Remember it for read proofs; trusted only once the
       // party is really allocated (finalize).
       svc.readProofGuard?.stageKey(r.partyId, Buffer.from(publicKey.keyData, "base64"));
+      if (covalidated) {
+        stagedBundles.stage(onboardingBundleKey(r.topologyTransactions), {
+          party: r.partyId,
+          publicKeyDer: Buffer.from(publicKey.keyData, "base64"),
+          fingerprint: r.publicKeyFingerprint,
+          multiHash: r.multiHash,
+        });
+      }
       return reply.send({
         party: r.partyId,
         publicKeyFingerprint: r.publicKeyFingerprint,
@@ -1202,6 +1595,8 @@ export async function registerWalletRoutes(
         signingAlgorithmSpec: string;
         signedBy: string;
       }>;
+      /** true: the wallet verified the co-validated (3-host, threshold 2) topology. */
+      covalidation?: unknown;
     };
   }>("/v1/wallet/onboard/finalize", async (req, reply) => {
     if (!authed(req, reply)) return;
@@ -1214,9 +1609,28 @@ export async function registerWalletRoutes(
     // faucet/claim, preapproval/self/commit) already carries a
     // limiter; these three did not, so the cheapest way to make us pay was the
     // one door with no lock on it.
-    if (!onboardAllowed(req, reply, "onboard/finalize", onboardIpCap(req))) return;
-    const { onboardingTransactions, multiHashSignatures } =
+    if (refuseRunner(req, reply)) return;
+    const { onboardingTransactions, multiHashSignatures, covalidation: covalidationAsked } =
       req.body ?? ({} as never);
+    const covalidated = covalidationAsked === true;
+    // A retry of a bundle whose limits were already charged is not charged or
+    // limited again (the wallet retries a pending finalize); everything else
+    // is limited as before.
+    const stagedKey =
+      covalidated && Array.isArray(onboardingTransactions) && onboardingTransactions.every((t) => typeof t === "string")
+        ? onboardingBundleKey(onboardingTransactions)
+        : undefined;
+    const staged = stagedKey !== undefined ? stagedBundles.get(stagedKey) : undefined;
+    const priorCharge = staged !== undefined ? partyCharges.get(staged.party) : undefined;
+    // EVERY finalize passes a per-IP minute limit. The first of a party the usual one;
+    // a retry of a paid party a limit sized for one wallet (it skips only the daily spend).
+    if (
+      !(priorCharge !== undefined
+        ? onboardAllowed(req, reply, "onboard/finalize-retry", ipCap(req, FINALIZE_RETRY_PER_IP_PER_MIN))
+        : onboardAllowed(req, reply, "onboard/finalize", onboardIpCap(req)))
+    ) {
+      return;
+    }
     // The shape is checked before anything is charged: a body that fails here
     // must not hold a budget slot, and one that passes reaches the participant.
     const isObject = (x: unknown): boolean => typeof x === "object" && x !== null && !Array.isArray(x);
@@ -1232,15 +1646,79 @@ export async function registerWalletRoutes(
         .code(400)
         .send({ error: "onboardingTransactions and multiHashSignatures required" });
     }
+    // The wallet signed a co-validated topology but this relay no longer (or
+    // not yet) runs co-validation, e.g. prepare came before a switch-off:
+    // allocating on our participant alone would leave a party that never
+    // activates. Nothing is allocated or charged.
+    if (covalidated && !svc.covalidation) {
+      cvOutcome("disabled");
+      return reply.code(409).send({ error: "covalidation_disabled" });
+    }
+    // Only a bundle this relay built for co-validation goes to the co-hosts:
+    // they would otherwise allocate whatever any caller sends.
+    if (covalidated && staged === undefined) {
+      cvOutcome("unknown_bundle");
+      return reply.code(409).send({ error: "covalidation_unknown_bundle" });
+    }
+    // One finalize in flight per party: another answers pending at once, with no
+    // round, no attempt counted and no charge.
+    if (staged !== undefined && inFlight.has(staged.party)) {
+      return reply
+        .code(503)
+        .header("Retry-After", String(COVALIDATION_RETRY_AFTER_S))
+        .send({ error: "covalidation_pending" });
+    }
+    // The signature must be the wallet's own, over exactly the bundle prepared.
+    // Checked before any charge or partner call: an anonymous caller cannot make
+    // us spend, or trip the co-host breaker, with a bundle it did not sign.
+    let canonicalSignatures: typeof multiHashSignatures = multiHashSignatures;
+    if (staged !== undefined) {
+      const sig = verifyStagedSignature(staged, multiHashSignatures);
+      if (sig === undefined) {
+        // Only signatures that do not check out are counted per bundle: that costs
+        // us a verify and nothing else, and honest retries are bounded elsewhere.
+        if (++staged.attempts > STAGED_BUNDLE_MAX_ATTEMPTS) {
+          return reply.code(429).header("Retry-After", "60").send({ error: "covalidation_retry_limit" });
+        }
+        return reply.code(400).send({ error: "invalid_signature" });
+      }
+      canonicalSignatures = [sig];
+    }
     // THE LINE PAST WHICH WE SPEND. Everything above is cheap and refusable;
-    // below, a permanent party exists and our traffic is gone.
-    const refund = onboardSpendAllowed(req, reply);
-    if (!refund) return;
+    // below, a permanent party exists and our traffic is gone. A PARTY pays
+    // once: its retries and re-prepares ride on the first charge.
+    // Charged once per party; the lookup and the charge are one synchronous step, so two
+    // finalizes of a party racing never both pay.
+    let refund: (o: { minute: boolean }) => void;
+    let charge: { node2Allocated: boolean };
+    let partyEntry: PartyCharge | undefined;
+    if (staged !== undefined) {
+      const c = partyCharges.chargeOnce(staged.party, () => onboardSpendAllowed(req, reply));
+      if (!c) return;
+      refund = c.entry.refund;
+      charge = c.entry;
+      partyEntry = c.entry;
+    } else {
+      const own = onboardSpendAllowed(req, reply);
+      if (!own) return;
+      refund = own;
+      charge = { node2Allocated: false };
+    }
     // `contacted` is set just before a participant is called, `written` once
     // the first one has allocated: from then on nothing charged above comes
     // back.
     let contacted = false;
     let written = false;
+    // A round to the partners was sent: its cost is spent, nothing comes back.
+    let roundUsed = false;
+    if (staged !== undefined) inFlight.add(staged.party);
+    const budgetEnd = Date.now() + (svc.covalidation?.totalBudgetMs ?? COVALIDATION_TOTAL_BUDGET_MS);
+    /** A call's time: its own default, or what is left of the whole finalize. */
+    const slice = (own: number, what: string): number => {
+      const left = budgetEnd - Date.now();
+      if (left <= 0) throw new CovalidationPendingError(`${what}: the finalize budget is spent`);
+      return Math.min(own, left);
+    };
     try {
       const allocation = {
         synchronizer: svc.synchronizerId,
@@ -1248,20 +1726,77 @@ export async function registerWalletRoutes(
         onboardingTransactions: onboardingTransactions.map((t) => ({
           transaction: t,
         })),
-        multiHashSignatures,
+        multiHashSignatures: canonicalSignatures,
       };
-      // A co-hosted party needs each hosting participant's own consent, so it
-      // is allocated on both; it becomes active only once both have. The
-      // co-host goes first: if it refuses, nothing was done on the primary.
-      if (svc.onboardCoHost) {
+      let r: { partyId: string };
+      if (covalidated && svc.covalidation) {
+        const cv = svc.covalidation;
+        const sliceMs = cv.allocateTimeoutMs ?? COVALIDATION_ALLOCATE_TIMEOUT_MS;
+        const stagedParty = staged!.party; // covalidated + not staged was answered above
+        const lookSlice = slice(ACTIVATION_GET_TIMEOUT_MS, "party look");
+        const activate = (countBreaker: boolean) =>
+          awaitActivation(stagedParty, cv.activationTimeoutMs, cv.activationPollMs ?? ACTIVATION_POLL_MS, budgetEnd, req.log, countBreaker);
+        // OUR participant first, before any round to the partners: a party it already
+        // has local needs no partner call, one it cannot read leaves nothing to decide.
+        const seen = await lookParty(stagedParty, lookSlice);
+        if (seen === "error") throw new CovalidationPendingError("could not read the party on our participant");
+        if (seen === "local") {
+          r = { partyId: stagedParty };
+          written = true;
+        } else if (seen === "nonlocal") {
+          // Ours and still activating: wait for it, no round. A restart forgets that we
+          // allocated it, so a party we have no record of gets the same wait; only one
+          // still not local after it lives on another participant.
+          r = { partyId: stagedParty };
+          if (charge.node2Allocated) {
+            written = true;
+            await activate(false);
+          } else {
+            try {
+              await activate(false);
+            } catch (e) {
+              if (e instanceof CovalidationPendingError) throw new PartyHostedElsewhereError(stagedParty);
+              throw e;
+            }
+            written = true;
+          }
+        } else {
+          // Not listed: a round to the partners. Its own party spacing and hour cap first,
+          // then the global budget (with room kept for trusted callers).
+          const denied = checkPartyRound(partyEntry!, Date.now(), cv.partyRoundsPerHour, cv.roundSpacingMs);
+          if (denied) throw new RoundDeniedError(denied);
+          if (!roundBudget.take(isTrusted(req))) throw new CovalidationPendingError("co-host rounds budget for this minute is spent");
+          recordPartyRound(partyEntry!, Date.now());
+          roundUsed = true;
+          // Every co-host first, all must accept: if one refuses, nothing is done on our
+          // participant (`written` stays false: a proposal on a co-host is not a party).
+          // The co-hosts' own identity provider is named, no user.
+          contacted = true;
+          await allocateOnCovalidators(cv.hosts, allocation, slice(sliceMs, "co-hosts"), req.log, stagedParty);
+          const ownSlice = slice(sliceMs, "our participant"); // before the call is made
+          const own = await allocateOnNode2(allocation, stagedParty, ownSlice, charge, budgetEnd, cv.partyLookMs ?? PARTY_LOOK_MS);
+          r = { partyId: own.partyId };
+          if (r.partyId !== stagedParty) {
+            throw new Error(`our participant allocated ${r.partyId}, not the prepared ${stagedParty}`);
+          }
+          written = true;
+          await activate(own.fresh);
+          coHostBreaker.recordSuccess(); // the whole co-validated onboarding worked
+        }
+      } else {
+        // A co-hosted party needs each hosting participant's own consent, so it
+        // is allocated on both; it becomes active only once both have. The
+        // co-host goes first: if it refuses, nothing was done on the primary.
+        if (svc.onboardCoHost) {
+          contacted = true;
+          await allocateOrPending(() => svc.onboardCoHost!.client.allocateExternalParty(allocation));
+          written = true;
+        }
         contacted = true;
-        await svc.onboardCoHost.client.allocateExternalParty(allocation);
+        r = await allocateOrPending(() => svc.client.allocateExternalParty(allocation));
         written = true;
       }
-      contacted = true;
-      const r = await svc.client.allocateExternalParty(allocation);
-      written = true;
-      if (svc.onboardCoHost && svc.onboardCoHost.grantPartyRights !== false) {
+      if (!covalidated && svc.onboardCoHost && svc.onboardCoHost.grantPartyRights !== false) {
         // The co-host learns that the party is active from the synchronizer, on
         // its own clock, so the first grant can come too early: retry briefly.
         // Still not fatal — the wallet works through the primary — but a party
@@ -1299,8 +1834,15 @@ export async function registerWalletRoutes(
       // abort onboarding, since the party is already allocated and usable.
       if (svc.grantPartyRights !== false) {
         try {
-          await svc.client.grantUserRights(svc.userId, r.partyId);
+          if (covalidated) {
+            const grantSlice = slice(svc.covalidation?.allocateTimeoutMs ?? COVALIDATION_ALLOCATE_TIMEOUT_MS, "rights grant");
+            await withinSlice(svc.client.grantUserRights(svc.userId, r.partyId), grantSlice, "rights grant");
+          } else {
+            await svc.client.grantUserRights(svc.userId, r.partyId);
+          }
         } catch (grantErr) {
+          // Out of time: answer so the wallet retries (the grant is idempotent).
+          if (grantErr instanceof CovalidationPendingError) throw grantErr;
           req.log.warn(
             { err: grantErr, party: r.partyId },
             "onboard/finalize: grantUserRights failed (non-fatal; relay user has ParticipantAdmin)"
@@ -1317,7 +1859,11 @@ export async function registerWalletRoutes(
       // created.
       svc.readProofGuard?.seedKey(r.partyId);
       let grant = false;
-      if (faucetCfg?.onOnboard === true && faucetSvc !== undefined) {
+      // A caller that already hung up (its own timeout) never sees the answer:
+      // do not spend a grant on a wallet it has dropped.
+      const clientGone = req.raw.socket?.destroyed === true || reply.raw.destroyed === true;
+      if (clientGone) req.log.warn({ party: r.partyId }, "onboard/finalize: caller gone, no starter grant reserved");
+      if (faucetCfg?.onOnboard === true && faucetSvc !== undefined && !clientGone) {
         const party = r.partyId;
         try {
           const reason = starterGrantCapped(req) ?? (await reserveFaucetGrant(party, req.ip));
@@ -1341,8 +1887,14 @@ export async function registerWalletRoutes(
           );
         }
       }
+      // The bundle is spent only now, with the answer: a failure after
+      // activation (a rights grant that timed out) must leave the retry working.
+      if (stagedKey !== undefined) stagedBundles.remove(stagedKey);
+      if (staged !== undefined) partyCharges.delete(staged.party);
+      if (covalidated) cvOutcome("ok");
       return reply.send({
         party: r.partyId,
+        ...(covalidated ? { covalidation: true } : {}),
         ...(grant
           ? { starterGrant: { status: "scheduled", amountCc: faucetCfg!.amountCc } }
           : {}),
@@ -1355,8 +1907,48 @@ export async function registerWalletRoutes(
       // no participant was called or one refused (a 4xx), so junk does not
       // hold the minute shared with trusted callers, while retries against a
       // struggling participant stay paced.
-      if (!written) refund({ minute: !contacted || provesNothingCommitted(err) });
+      if (err instanceof CovalidationPendingError) {
+        // Transient: the same finalize is safe to send again, and it is not
+        // charged again (the staged bundle holds the first charge). No starter
+        // grant has been reserved at this point.
+        req.log.warn({ err: err.message, party: staged?.party }, "onboard/finalize: co-validated onboarding pending");
+        cvOutcome("pending");
+        return reply
+          .code(503)
+          .header("Retry-After", String(COVALIDATION_RETRY_AFTER_S))
+          .send({ error: "covalidation_pending" });
+      }
+      if (err instanceof RoundDeniedError) {
+        // This party's next round has to wait, or is over its hour's cap. Nothing was sent.
+        cvOutcome("round_denied");
+        return reply
+          .code(err.denied.status)
+          .header("Retry-After", String(err.denied.retryAfterS))
+          .send({ error: err.denied.status === 429 ? "covalidation_retry_limit" : "covalidation_pending" });
+      }
+      if (err instanceof PartyHostedElsewhereError) {
+        cvOutcome("party_hosted_elsewhere");
+        req.log.warn({ party: staged?.party }, "onboard/finalize: our participant has this party but it is not local here");
+        // Free only when no round was sent: after one, it would be a free replay.
+        if (!roundUsed) {
+          refund({ minute: true });
+          if (staged !== undefined) partyCharges.delete(staged.party);
+        }
+        return reply.code(409).send({ error: "party_hosted_elsewhere" });
+      }
+      // Failed for good (not pending): the charge comes back when nothing was written.
+      // A round that was sent is not given back (the charge record stays, so the next
+      // send is not charged again either).
+      if (!written && !roundUsed) {
+        refund({ minute: !contacted || provesNothingCommitted(err) || err instanceof CovalidationHostError });
+        if (staged !== undefined) partyCharges.delete(staged.party);
+      }
+      if (err instanceof CovalidationHostError) {
+        return reply.code(502).send({ error: "covalidation_host_error", host: err.host });
+      }
       return relayError(reply, "onboard/finalize", err);
+    } finally {
+      if (staged !== undefined) inFlight.delete(staged.party);
     }
   });
 

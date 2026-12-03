@@ -338,13 +338,16 @@ export type CantonErrorCode =
   // opposite client behaviour: `execute_failed` is the catch-all around the
   // submit and may hide a network failure over a submission that committed, so
   // a client must stop and let a human check the ledger. This one is a verdict
-  // that ARRIVED, from conflict detection, before any effect — nothing moved,
-  // and a re-pay over fresh holdings is a retry rather than a second payment.
+  // that ARRIVED, from conflict detection, before any effect: nothing moved.
+  // The client still does not pay again on its own (a payment it signed is
+  // never re-paid); paying again over fresh holdings is a new payment, the
+  // caller's decision.
   //
-  // It is reachable on the honest path: pay/prepare picks input Amulets
-  // largest-first from the ACS and keeps no record, so two payments from one
-  // party overlapping in time are built over the same holding and the ledger
-  // settles exactly one of them.
+  // It is reachable on the honest path. pay/prepare reserves the inputs it
+  // hands out until their executeBefore, so overlapping payments from one
+  // party get disjoint holdings when its free ones cover the amount; when they
+  // do not (a wallet with one Amulet), selection falls back to the full set,
+  // both are built over the same holding, and the ledger settles exactly one.
   | "invalid_exact_canton_input_contention"
   // (9) self-payment safety guard: the proven sender equals the executor /
   // feePayer (the facilitator). Fail-closed — the facilitator must never move

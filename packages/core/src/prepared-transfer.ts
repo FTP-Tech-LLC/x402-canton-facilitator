@@ -5224,10 +5224,13 @@ export function assertPreparedTcCancelOrder(
 /** Tradecraft package ids that define `SettlementWithdrawalRequest` (added in
  *  DAR 1.3.12), newest first. A later Tradecraft release must be added here (or
  *  passed by the caller) before its requests sign.
+ *  - 1.3.22: from the official DAR (sha256 51f585fb…ad29, SDK 3.5.1); the
+ *    venue's AMMRules disclosures run it by 2026-11-24.
  *  - 1.3.17: from the official DAR (sha256 6e27cc48…b009, SDK 3.5.1); the
  *    venue's AMMRules disclosure moved to it by 2026-11-03.
  *  - 1.3.12: measured on MainNet, 2026-10-17. */
 export const KNOWN_TRADECRAFT_PACKAGE_IDS: readonly string[] = [
+  "734126bf069cd4632ee25264ad7e42307a2cd60d9d210ef4e418262fd7479371", // canton-swap-amm-vault 1.3.22
   "cc7b9c858ede67e7fbde2b7e557da1e63dfccee56bdd7ce63734ee2d3e9a7dfe", // canton-swap-amm-vault 1.3.17
   "97571dd8610f5d98ec99ebd5bee9edb09d44a7a025b9d088517bde0bfb3bc2dc", // canton-swap-amm-vault 1.3.12
 ];

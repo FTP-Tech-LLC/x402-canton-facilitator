@@ -16,6 +16,8 @@ import {
 } from "@ftptech/x402-canton-ledger";
 import { MerchantContractService } from "./canton/merchant-contract.js";
 import { mintUnsafeHmacJwt, createOidcTokenProvider } from "./auth/token.js";
+import { CovalidatorClient } from "./canton/covalidator-client.js";
+import { covalidationCapability } from "./covalidation-pinned.js";
 import { createConsumedStore, type ConsumedPaymentStore } from "./db/consumed-store.js";
 import {
   createInlineSettleStore,
@@ -110,6 +112,8 @@ export interface Services {
   onboardDailyMaxAnonymous: number;
   /** Allocations per 24h per network without a trusted key (config.walletOnboardDailyMaxPerIp). */
   onboardDailyMaxPerIp: number;
+  /** Refuse anonymous onboarding from GitHub Actions runners (config.walletOnboardBlockGithubActions). */
+  onboardBlockGithubActions: boolean;
   /** Part of onboardDailyMax for callers with a trusted key (config.walletOnboardDailyMaxTrusted). */
   onboardDailyMaxTrusted: number;
   /** Per-caller ceiling on onboard/prepare and onboard/finalize per minute. */
@@ -277,6 +281,16 @@ export interface Services {
   onboardCoHost:
     | { participantUid: string; client: CantonClient; userId: string; grantPartyRights: boolean }
     | undefined;
+  /** Co-validated onboarding (see config.covalidation). */
+  covalidation:
+    | {
+        hosts: Array<{ uid: string; idp: string; client: Pick<CovalidatorClient, "allocateExternalParty"> }>;
+        threshold: number;
+        activationTimeoutMs: number;
+        /** What a wallet must send in `capabilities` for this host set. */
+        capability: string;
+      }
+    | undefined;
   /** Grant our user CanActAs on each onboarded wallet on the primary. */
   grantPartyRights: boolean;
 }
@@ -362,6 +376,39 @@ export function buildServices(config: FacilitatorConfig): Services {
     sp && secondaryToken !== undefined
       ? new CantonClient({ participantUrl: sp.url, token: secondaryToken, packageName: "canton-x402", timeoutMs: 45_000 })
       : undefined;
+  // Co-validating hosts: their proxies take only POST /v2/parties/external/allocate.
+  // They get the co-validation OIDC client only: our own participant's token is
+  // a ParticipantAdmin user's and never leaves for another operator.
+  const covalidation: Services["covalidation"] = config.covalidation
+    ? (() => {
+        const cvToken = createOidcTokenProvider({ ...config.covalidation.oidc });
+        const uids = [config.covalidation.ownUid, ...config.covalidation.hosts.map((h) => h.uid)];
+        const out: NonNullable<Services["covalidation"]> = {
+          threshold: config.covalidation.threshold,
+          activationTimeoutMs: config.covalidation.activationTimeoutMs,
+          capability: covalidationCapability(uids, config.covalidation.threshold),
+          hosts: config.covalidation.hosts.map((h) => ({
+            uid: h.uid,
+            idp: h.idp,
+            client: new CovalidatorClient({ baseUrl: h.url, token: cvToken }),
+          })),
+        };
+        // One line at start: what co-validation will offer. No secrets. (stderr:
+        // the lint allows only warn/error; the line says level "info".)
+        console.warn(
+          JSON.stringify({
+            level: "info",
+            msg: "co-validated onboarding enabled",
+            ownUid: config.covalidation.ownUid,
+            coHosts: out.hosts.map((h) => h.uid),
+            threshold: out.threshold,
+            capability: out.capability,
+            activationTimeoutMs: out.activationTimeoutMs,
+          })
+        );
+        return out;
+      })()
+    : undefined;
   const router = createParticipantRouter({
     primary: { name: "primary", id: participantId(config.participantUrl), client, userId },
     secondary:
@@ -629,6 +676,7 @@ export function buildServices(config: FacilitatorConfig): Services {
             grantPartyRights: config.secondaryParticipant?.grantPartyRights ?? true,
           }
         : undefined,
+    covalidation,
     grantPartyRights: config.grantPartyRights,
     client,
     scan,
@@ -683,6 +731,7 @@ export function buildServices(config: FacilitatorConfig): Services {
     onboardDailyMax: config.walletOnboardDailyMax,
     onboardDailyMaxAnonymous: config.walletOnboardDailyMaxAnonymous,
     onboardDailyMaxPerIp: config.walletOnboardDailyMaxPerIp,
+    onboardBlockGithubActions: config.walletOnboardBlockGithubActions,
     onboardDailyMaxTrusted: config.walletOnboardDailyMaxTrusted,
     onboardRateMaxPerIp: config.walletOnboardRateMaxPerIp,
     trustedKeys: config.walletTrustedKeys,
