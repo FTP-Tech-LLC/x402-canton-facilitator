@@ -18,7 +18,7 @@ canton-agent-wallet pay --max 0.05 https://api.example.com/resource
 
 To find an API to pay: `curl https://facilitator.ftptech.xyz/discovery/resources`.
 
-The FTP relay settles on Canton MainNet, so payments spend real Canton Coin (CC). The relay sends a new wallet a 0.2 CC starter grant, within its per-IP and daily limits. To add more, send CC to the party id from `address`, then run `claim`. Creating a wallet accepts the [Terms of Service](https://ftp-tech.mintlify.site/terms).
+The FTP relay settles on Canton MainNet, so payments spend real Canton Coin (CC). A new wallet starts empty: send CC to the party id from `address`, then run `claim`. Creating a wallet accepts the [Terms of Service](https://ftp-tech.mintlify.site/terms).
 
 In code:
 
@@ -38,17 +38,18 @@ const res = await payFetch("https://api.example.com/resource");
 
 | Command | Does |
 | --- | --- |
-| `create --relay-url <url>` | Create the wallet (once) |
+| `create --relay-url <url> [--hint <name>]` | Create the wallet (once); `--hint` names the party, default `agent` |
 | `address` | Print the party id |
 | `balance` | Show every token the wallet holds |
 | `claim` | Accept incoming transfers |
 | `pay [--max <n>] [--pay-to <party>] [--asset <SYM>] <url>` | Fetch a URL and pay its 402 |
-| `withdraw --to <party> [--amount <n>]` | Send CC, or a token with `--admin <registrar> --id <SYM>` |
+| `withdraw --to <party> [--amount <n>] [--memo <text>]` | Send CC, or a token with `--admin <registrar> --id <SYM>`; `--memo` carries an exchange deposit tag |
 | `preapproval [--status]` | Merchant: let payments settle to this wallet |
 | `merge [--dry-run] [--yes]` | Fold many small holdings into a few |
 | `swap --in <SYM> --out <SYM> --amount <n>` | Swap CC and a registry token |
 | `tc setup\|orders\|status\|fills\|cancel\|withdraw --pair <A>/<B>` | Tradecraft queued mode |
-| `export`, `import [--key-file <path>]` | Back up or restore the key |
+| `export`, `import [--key-file <path>] [--hint <name>]` | Back up or restore the key; a wallet made with `--hint` restores only with the same `--hint` |
+| `rehost sign --shape add\|final\|abort --in <f> --out <f> --current <f> --current <f> --serial <n> --hosts <uid:PERM,..> --threshold <n>` | Check and sign one hosting proposal of this party (moving it to another node); `rehost sign --help` has the rest |
 | `set-relay <url>` | Change the saved relay |
 
 `canton-agent-wallet` with no command prints every flag.
@@ -60,7 +61,7 @@ const res = await payFetch("https://api.example.com/resource");
 - If `withdraw`, `swap`, `merge` or `claim` times out, loses the connection or gets a 5xx, it may still have gone through. Check `balance` before you run it again.
 - `withdraw` without `--amount` sends the full balance.
 - A token such as USDCx is paid only with consent: list it in `CANTON_AGENT_PAYABLE_INSTRUMENTS` as `<admin>|<id>`.
-- `~/.canton-agent/wallet.json` holds the key, so it is your money. Back it up with `export`.
+- `~/.canton-agent/wallet.json` holds the key and the party id, so it is your money. Back up the file itself, or keep the party id `export` prints next to the key.
 - A merchant needs a live `TransferPreapproval` for each token it accepts, or payments to it fail.
 
 ## Docs

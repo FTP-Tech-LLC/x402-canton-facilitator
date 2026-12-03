@@ -1,5 +1,11 @@
 # @ftptech/x402-canton-core
 
+## 1.9.3
+
+### Patch Changes
+
+- 0e399d9: Trust Tradecraft canton-swap-amm-vault 1.3.22 (734126bf…) for queued-mode withdrawal requests, as the newest entry of KNOWN_TRADECRAFT_PACKAGE_IDS. The venue's AMMRules run 1.3.22 since 2026-11-24; without it a withdrawal request was created in 1.3.17.
+
 ## 1.9.2
 
 ### Patch Changes

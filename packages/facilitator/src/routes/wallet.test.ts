@@ -1,7 +1,10 @@
-import { CantonError } from "@ftptech/x402-canton-ledger";
+import { CantonError, ED25519_WIRE_CONSTANTS } from "@ftptech/x402-canton-ledger";
+import { generateKeyPairSync, sign as cryptoSign } from "node:crypto";
 import { FaucetPreSubmitError } from "../canton/faucet.js";
 import { describe, it, expect, vi, afterEach } from "vitest";
 import Fastify from "fastify";
+import { CoHostBreaker } from "./covalidation.js";
+import { covalidationCapability } from "../covalidation-pinned.js";
 import { registerWalletRoutes, deniedChoice, type WalletRelayServices } from "./wallet.js";
 import { UnfundedFeePartyError } from "../canton/preapproval.js";
 import { SubmissionOutcomeUnknownError } from "../canton/transfer-factory.js";
@@ -123,6 +126,52 @@ describe("wallet relay routes", () => {
     const r = await a.inject({ method: "POST", url: "/v1/wallet/onboard/prepare", payload: { partyHint: "agent" } });
     expect(r.statusCode).toBe(400);
     await a.close();
+  });
+
+  describe("onboarding from GitHub Actions runners", () => {
+    const runners = { has: (ip: string) => ip.startsWith("4.148."), size: () => 1, stop: () => {} };
+    const fin = { onboardingTransactions: ["tx1"], multiHashSignatures: [{ format: "F", signature: "S", signingAlgorithmSpec: "A", signedBy: "fp1" }] };
+
+    it("refuses finalize from a runner without a trusted key before anything is allocated, and says how to get around it", async () => {
+      const s = svc({ onboardIpBlock: runners });
+      const a = await build(s);
+      const f = await a.inject({ method: "POST", url: "/v1/wallet/onboard/finalize", payload: fin, remoteAddress: "4.148.10.20" });
+      expect(f.statusCode).toBe(403);
+      expect((f.json() as { error: string }).error).toMatch(/cannot be created from this network.*hosted MCP at https:\/\/pay\.ftptech\.xyz\/mcp.*API key/);
+      expect(s.client.allocateExternalParty).not.toHaveBeenCalled();
+      expect(s.client.grantUserRights).not.toHaveBeenCalled();
+      await a.close();
+    });
+
+    it("leaves prepare open from a runner: it allocates nothing, and a wallet restore needs only it", async () => {
+      const s = svc({ onboardIpBlock: runners });
+      const a = await build(s);
+      const p = await a.inject({ method: "POST", url: "/v1/wallet/onboard/prepare", payload: pk, remoteAddress: "4.148.10.20" });
+      expect(p.statusCode).toBe(200);
+      await a.close();
+    });
+
+    it("lets a runner with a trusted key onboard, and any other address", async () => {
+      const s = svc({ onboardIpBlock: runners, trustedKeys: [TRUSTED_KEY] });
+      const a = await build(s);
+      const t = await a.inject({ method: "POST", url: "/v1/wallet/onboard/finalize", payload: fin, headers: trusted, remoteAddress: "4.148.10.20" });
+      const o = await a.inject({ method: "POST", url: "/v1/wallet/onboard/finalize", payload: fin, remoteAddress: "203.0.113.5" });
+      expect(t.statusCode).toBe(200);
+      expect(o.statusCode).toBe(200);
+      await a.close();
+    });
+
+    it("refusing a runner spends none of the day's anonymous share", async () => {
+      const s = svc({ onboardIpBlock: runners, onboardDailyMax: 1, onboardDailyMaxAnonymous: 1 });
+      const a = await build(s);
+      for (let i = 0; i < 3; i++) {
+        const r = await a.inject({ method: "POST", url: "/v1/wallet/onboard/finalize", payload: fin, remoteAddress: "4.148.10.20" });
+        expect(r.statusCode).toBe(403);
+      }
+      const ok = await a.inject({ method: "POST", url: "/v1/wallet/onboard/finalize", payload: fin, remoteAddress: "203.0.113.5" });
+      expect(ok.statusCode).toBe(200);
+      await a.close();
+    });
   });
 
   it("onboard/finalize → {party} + grants the relay user CanActAs", async () => {
@@ -3460,6 +3509,1115 @@ describe("onboarding co-hosted on a second participant", () => {
       expect.not.objectContaining({ otherConfirmingParticipantUids: expect.anything() })
     );
     await a.close();
+  });
+});
+
+describe("co-validated onboarding (our participant + two co-hosts, threshold 2)", () => {
+  const OWN = "FTP-validator-2::1220" + "da".repeat(32);
+  const NJ = "nodejumper-main-1::1220" + "13".repeat(32);
+  const QA = "qasara-validator-1::1220" + "63".repeat(32);
+  const PARTY = "agent::1220" + "ab".repeat(32);
+  const CAP = covalidationCapability([OWN, NJ, QA], 2);
+  // The wallet's key: prepare stages it, finalize must carry its signature of the staged multiHash.
+  const keys = generateKeyPairSync("ed25519");
+  const MULTI_HASH = Buffer.from("the-multihash-bytes").toString("base64");
+  const cvPk = {
+    publicKey: {
+      format: ED25519_WIRE_CONSTANTS.publicKeyFormat,
+      keyData: keys.publicKey.export({ format: "der", type: "spki" }).toString("base64"),
+      keySpec: ED25519_WIRE_CONSTANTS.keySpec,
+    },
+    partyHint: "agent",
+  };
+  const goodSig = (over: Record<string, unknown> = {}) => ({
+    format: ED25519_WIRE_CONSTANTS.signatureFormat,
+    signature: cryptoSign(null, Buffer.from(MULTI_HASH, "base64"), keys.privateKey).toString("base64"),
+    signingAlgorithmSpec: ED25519_WIRE_CONSTANTS.signingAlgorithmSpec,
+    signedBy: "fp1",
+    ...over,
+  });
+  const finalizeBody = {
+    onboardingTransactions: ["tx1"],
+    multiHashSignatures: [goodSig()],
+    covalidation: true,
+  };
+  const http = (status: number, id?: string, text = "x") =>
+    Object.assign(new Error(`HTTP ${status}`), {
+      code: "HTTP_ERROR",
+      status,
+      responseBody: id ? JSON.stringify({ code: id, cause: text }) : text,
+    });
+  const http409 = (id: string, cause = "x") => http(409, id, cause);
+  const timeoutErr = () => Object.assign(new Error("aborted"), { code: "TIMEOUT" });
+  const netErr = () => Object.assign(new Error("fetch failed"), { code: "TRANSPORT_ERROR" });
+
+  /** Our participant knows nothing of the party until it was allocated there, then it is local or not. */
+  const localAfterAllocate = (c: Record<string, ReturnType<typeof vi.fn>>, local: boolean): void => {
+    c.getPartyDetails = c.getPartyDetails ?? vi.fn();
+    c.getPartyDetails.mockReset();
+    c.getPartyDetails.mockImplementation(async () =>
+      allocated(c) ? { party: PARTY, isLocal: local } : undefined
+    );
+  };
+  /** Our participant allocated the party (an allocate that came back fine). */
+  const allocated = (c: Record<string, ReturnType<typeof vi.fn>>): boolean =>
+    c.allocateExternalParty!.mock.settledResults.some((r) => r.type === "fulfilled");
+
+  function covalidated(over: Partial<WalletRelayServices> = {}, breaker?: CoHostBreaker) {
+    const nj = { allocateExternalParty: vi.fn().mockResolvedValue({ partyId: PARTY }) };
+    const qa = { allocateExternalParty: vi.fn().mockResolvedValue({ partyId: PARTY }) };
+    const recordCovalidation = vi.fn();
+    const recordRelayError = vi.fn();
+    const s = svc({
+      metrics: { recordCovalidation, recordRelayError } as never,
+      covalidation: {
+        hosts: [
+          { uid: NJ, idp: "ftp-nj", client: nj as never },
+          { uid: QA, idp: "ftp-qa", client: qa as never },
+        ],
+        threshold: 2,
+        capability: CAP,
+        activationTimeoutMs: 200,
+        activationPollMs: 5,
+        roundSpacingMs: 0, // the spacing and hour cap have their own tests
+        ...(breaker ? { breaker } : {}),
+      },
+      ...over,
+    });
+    const c = s.client as unknown as Record<string, ReturnType<typeof vi.fn>>;
+    c.generateExternalPartyTopology = vi.fn().mockResolvedValue({
+      partyId: PARTY,
+      publicKeyFingerprint: "fp1",
+      topologyTransactions: ["tx1"],
+      multiHash: MULTI_HASH,
+    });
+    c.allocateExternalParty = vi.fn().mockResolvedValue({ partyId: PARTY });
+    localAfterAllocate(c, true);
+    return { s, nj, qa, c, recordCovalidation, recordRelayError };
+  }
+  const prep = (a: Awaited<ReturnType<typeof build>>, extra: object = {}) =>
+    a.inject({ method: "POST", url: "/v1/wallet/onboard/prepare", payload: { ...cvPk, ...extra } });
+  /** Prepare first (it stages the bundle), then finalize, as a wallet does. */
+  const fin = async (a: Awaited<ReturnType<typeof build>>, body: object = finalizeBody) => {
+    await prep(a, { capabilities: [CAP] });
+    return a.inject({ method: "POST", url: "/v1/wallet/onboard/finalize", payload: body });
+  };
+  const finOnly = (a: Awaited<ReturnType<typeof build>>, body: object = finalizeBody) =>
+    a.inject({ method: "POST", url: "/v1/wallet/onboard/finalize", payload: body });
+  /** An app whose log lines can be read back. */
+  async function buildLogged(s: WalletRelayServices) {
+    const lines: Array<Record<string, unknown>> = [];
+    const a = Fastify({ logger: { level: "info", stream: { write: (l: string) => lines.push(JSON.parse(l)) } } });
+    await registerWalletRoutes(a, s);
+    return { a, lines };
+  }
+  const outcomes = (m: ReturnType<typeof vi.fn>) => m.mock.calls.map((c) => c[0] as string);
+  /** The next prepare builds ANOTHER party (own bundle, own charge); returns its finalize body. */
+  const otherParty = (c: Record<string, ReturnType<typeof vi.fn>>) => {
+    const other = "other::1220" + "cd".repeat(32);
+    c.generateExternalPartyTopology!.mockResolvedValue({
+      partyId: other,
+      publicKeyFingerprint: "fp1",
+      topologyTransactions: ["txB"],
+      multiHash: MULTI_HASH,
+    });
+    return { ...finalizeBody, onboardingTransactions: ["txB"] };
+  };
+  /** A finalize that waits for activation gives up quickly. */
+  const quick = (s: WalletRelayServices): void => {
+    s.covalidation!.activationTimeoutMs = 12;
+    s.covalidation!.activationPollMs = 3;
+  };
+
+  describe("prepare", () => {
+    it("names both co-hosts and threshold 2 for a wallet that sends the capability of this set", async () => {
+      const { s } = covalidated();
+      const a = await build(s);
+      expect((await prep(a, { capabilities: [CAP] })).statusCode).toBe(200);
+      expect(s.client.generateExternalPartyTopology).toHaveBeenCalledWith(
+        expect.objectContaining({ otherConfirmingParticipantUids: [NJ, QA], confirmationThreshold: 2 })
+      );
+      await a.close();
+    });
+
+    it("R9: no capability, the old plain one, another set's hash: the normal single-host topology, no error", async () => {
+      const { s, c } = covalidated();
+      const a = await build(s);
+      for (const capabilities of [undefined, [], ["covalidation-v1"], ["something-else"], [covalidationCapability([OWN, NJ], 2)]]) {
+        const r = await prep(a, capabilities === undefined ? {} : { capabilities });
+        expect(r.statusCode).toBe(200);
+      }
+      for (const call of c.generateExternalPartyTopology!.mock.calls) {
+        expect(call[0]).toEqual(expect.not.objectContaining({ otherConfirmingParticipantUids: expect.anything() }));
+        expect(call[0]).toEqual(expect.objectContaining({ confirmationThreshold: 0 }));
+      }
+      await a.close();
+    });
+
+    it("an unconfigured relay answers the single-host topology even when asked", async () => {
+      const plain = svc();
+      const b = await build(plain);
+      await prep(b, { capabilities: [CAP] });
+      expect(plain.client.generateExternalPartyTopology).toHaveBeenCalledWith(
+        expect.not.objectContaining({ otherConfirmingParticipantUids: expect.anything() })
+      );
+      await b.close();
+    });
+  });
+
+  describe("finalize", () => {
+    it("allocates on both co-hosts under their identity provider (R8: echoes covalidation), then here, and grants only here", async () => {
+      const { s, nj, qa, c, recordCovalidation } = covalidated();
+      const a = await build(s);
+      const r = await fin(a);
+      expect(r.statusCode).toBe(200);
+      expect(r.json()).toEqual({ party: PARTY, covalidation: true });
+      for (const [h, idp] of [[nj, "ftp-nj"], [qa, "ftp-qa"]] as const) {
+        expect(h.allocateExternalParty).toHaveBeenCalledWith(
+          expect.objectContaining({ identityProviderId: idp, onboardingTransactions: [{ transaction: "tx1" }] }),
+          expect.objectContaining({ timeoutMs: expect.any(Number) })
+        );
+        expect(h.allocateExternalParty.mock.calls[0]![0]).not.toHaveProperty("userId");
+      }
+      expect(c.allocateExternalParty).toHaveBeenCalledWith(expect.objectContaining({ identityProviderId: "" }));
+      expect(c.getPartyDetails).toHaveBeenCalledWith(PARTY);
+      expect(c.grantUserRights).toHaveBeenCalledTimes(1);
+      expect(c.grantUserRights).toHaveBeenCalledWith("facilitator@clients", PARTY);
+      expect(outcomes(recordCovalidation)).toContain("ok");
+      await a.close();
+    });
+
+    it("a finalize without the flag is the old one-participant path, with no echo", async () => {
+      const { s, nj, qa, c } = covalidated();
+      const a = await build(s);
+      const { covalidation: _drop, ...plain } = finalizeBody;
+      const r = await fin(a, plain);
+      expect(r.statusCode).toBe(200);
+      expect(r.json()).toEqual({ party: PARTY });
+      expect(nj.allocateExternalParty).not.toHaveBeenCalled();
+      expect(qa.allocateExternalParty).not.toHaveBeenCalled();
+      expect(c.getPartyDetails).not.toHaveBeenCalled();
+      await a.close();
+    });
+
+    it("covalidation: true while the relay is not configured: 409, nothing allocated", async () => {
+      const s = svc();
+      const recordCovalidation = vi.fn();
+      const a = await build({ ...s, metrics: { recordCovalidation } as never });
+      const r = await finOnly(a);
+      expect(r.statusCode).toBe(409);
+      expect(r.json()).toEqual({ error: "covalidation_disabled" });
+      expect(s.client.allocateExternalParty).not.toHaveBeenCalled();
+      expect(outcomes(recordCovalidation)).toEqual(["disabled"]);
+      await a.close();
+    });
+  });
+
+  describe("only a prepared bundle reaches the co-hosts", () => {
+    it("an unknown bundle: 409, no calls, and no budget held", async () => {
+      const { s, nj, qa, c, recordCovalidation } = covalidated({ onboardRateMaxGlobal: 1 });
+      const a = await build(s);
+      const r = await finOnly(a); // never prepared
+      expect(r.statusCode).toBe(409);
+      expect(r.json()).toEqual({ error: "covalidation_unknown_bundle" });
+      // prepared WITHOUT the capability: not staged either
+      await prep(a);
+      expect((await finOnly(a)).statusCode).toBe(409);
+      // another list is another bundle
+      await prep(a, { capabilities: [CAP] });
+      expect((await finOnly(a, { ...finalizeBody, onboardingTransactions: ["tx1", "tx2"] })).statusCode).toBe(409);
+      for (const h of [nj, qa]) expect(h.allocateExternalParty).not.toHaveBeenCalled();
+      expect(c.allocateExternalParty).not.toHaveBeenCalled();
+      expect(outcomes(recordCovalidation)).toContain("unknown_bundle");
+      expect((await finOnly(a)).statusCode).toBe(200); // the budget of one is still there
+      await a.close();
+    });
+
+    it("R1: the bundle is spent only with the 200: a rights grant that hangs is 503 and the retry still works", async () => {
+      const { s, c } = covalidated();
+      s.covalidation!.totalBudgetMs = 150;
+      c.grantUserRights.mockReturnValueOnce(new Promise(() => {}));
+      const a = await build(s);
+      const first = await fin(a);
+      expect(first.statusCode).toBe(503);
+      s.covalidation!.totalBudgetMs = 100_000;
+      const retry = await finOnly(a); // no new prepare
+      expect(retry.statusCode).toBe(200);
+      expect((await finOnly(a)).statusCode).toBe(409); // now it is spent
+      await a.close();
+    });
+
+    it("a staged bundle expires after 15 minutes", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      try {
+        const { s } = covalidated();
+        const a = await build(s);
+        await prep(a, { capabilities: [CAP] });
+        vi.advanceTimersByTime(15 * 60_000 + 1);
+        expect((await finOnly(a)).statusCode).toBe(409);
+        await a.close();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("R3: the party is the staged one: another party from our participant is an error", async () => {
+      const { s, c } = covalidated();
+      c.allocateExternalParty.mockResolvedValue({ partyId: "other::1220" + "cd".repeat(32) });
+      const a = await build(s);
+      const r = await fin(a);
+      expect(r.statusCode).toBe(502);
+      expect(c.grantUserRights).not.toHaveBeenCalled();
+      await a.close();
+    });
+  });
+
+  describe("R2: the limits are charged once per prepared bundle", () => {
+    it("retries of a pending finalize are not charged or refused by the global, per-IP or daily limits", async () => {
+      const { s, c } = covalidated({ onboardRateMaxGlobal: 1, onboardRateMaxPerIp: 1, onboardDailyMax: 1 });
+      localAfterAllocate(c, false);
+      const a = await build(s);
+      expect((await fin(a)).statusCode).toBe(503);
+      for (let i = 0; i < 3; i++) expect((await finOnly(a)).statusCode).toBe(503); // not 429
+      localAfterAllocate(c, true);
+      expect((await finOnly(a)).statusCode).toBe(200);
+      await a.close();
+    });
+
+    it("a different bundle is charged on its own", async () => {
+      const { s } = covalidated({ onboardRateMaxGlobal: 1 });
+      const a = await build(s);
+      expect((await fin(a)).statusCode).toBe(200);
+      expect((await fin(a)).statusCode).toBe(429);
+      await a.close();
+    });
+
+    it("a refusal for good after a round keeps the charge on record: the same bundle goes on, unrefunded and uncharged again", async () => {
+      const { s, qa, c } = covalidated({ onboardRateMaxGlobal: 1 });
+      qa.allocateExternalParty.mockRejectedValueOnce(http(400, "INVALID_ARGUMENT"));
+      const a = await build(s);
+      expect((await fin(a)).statusCode).toBe(502);
+      expect((await finOnly(a)).statusCode).toBe(200); // not charged again
+      // ... and the slot did not come back: another party finds the budget spent
+      const body = otherParty(c);
+      expect((await fin(a, body)).statusCode).toBe(429);
+      await a.close();
+    });
+  });
+
+  describe("R4: transient is pending, only a definite refusal is final", () => {
+    it.each([
+      ["a 503", () => http(503, undefined, "overloaded")],
+      ["a 500", () => http(500)],
+      ["a 502", () => http(502)],
+      ["a 408", () => http(408)],
+      ["a 429", () => http(429)],
+      ["a timeout", () => timeoutErr()],
+      ["a network error", () => netErr()],
+    ])("a co-host answering with %s: 503 covalidation_pending, nothing on our node", async (_n, err) => {
+      const { s, qa, c } = covalidated();
+      qa.allocateExternalParty.mockRejectedValueOnce(err());
+      const a = await build(s);
+      const r = await fin(a);
+      expect(r.statusCode).toBe(503);
+      expect(r.json()).toEqual({ error: "covalidation_pending" });
+      expect(r.headers["retry-after"]).toBe("5");
+      expect(c.allocateExternalParty).not.toHaveBeenCalled();
+      expect((await finOnly(a)).statusCode).toBe(200); // the retry works
+      await a.close();
+    });
+
+    it("our participant answering 503 or timing out: pending; answering 400: final", async () => {
+      const { s, c } = covalidated();
+      c.allocateExternalParty.mockRejectedValueOnce(http(503)).mockRejectedValueOnce(netErr());
+      const a = await build(s);
+      expect((await fin(a)).statusCode).toBe(503);
+      expect((await finOnly(a)).statusCode).toBe(503);
+      c.allocateExternalParty.mockRejectedValueOnce(http(400, "INVALID_ARGUMENT"));
+      expect((await finOnly(a)).statusCode).toBe(502);
+      await a.close();
+    });
+
+    it("a co-host that never answers is 503 inside its slice, and our node is not asked", async () => {
+      const { s, qa, c } = covalidated();
+      s.covalidation!.allocateTimeoutMs = 20;
+      qa.allocateExternalParty.mockReturnValueOnce(new Promise(() => {}));
+      const a = await build(s);
+      const t0 = Date.now();
+      const r = await fin(a);
+      expect(Date.now() - t0).toBeLessThan(1000);
+      expect(r.statusCode).toBe(503);
+      expect(c.allocateExternalParty).not.toHaveBeenCalled();
+      await a.close();
+    });
+
+    it("our own allocate that never answers is also 503, not a hang", async () => {
+      const { s, c } = covalidated();
+      s.covalidation!.allocateTimeoutMs = 20;
+      c.allocateExternalParty.mockReturnValueOnce(new Promise(() => {}));
+      const a = await build(s);
+      expect((await fin(a)).statusCode).toBe(503);
+      await a.close();
+    });
+  });
+
+  describe("already allocated counts as done", () => {
+    it.each(["EXTERNAL_PARTY_ALREADY_EXISTS", "TOPOLOGY_MAPPING_ALREADY_EXISTS"])(
+      "R3: %s at the co-hosts and at our participant, with no party in the text",
+      async (id) => {
+        const { s, nj, qa, c } = covalidated();
+        for (const h of [nj, qa, c]) h.allocateExternalParty.mockRejectedValue(http409(id, "no party named here"));
+        // not listed at first, then local: the answer to "already there" is found by looking, not by reading text
+        c.getPartyDetails.mockReset();
+        c.getPartyDetails.mockResolvedValueOnce(undefined).mockResolvedValue({ party: PARTY, isLocal: true });
+        const a = await build(s);
+        const r = await fin(a);
+        expect(r.statusCode).toBe(200);
+        expect(r.json()).toEqual({ party: PARTY, covalidation: true });
+        await a.close();
+      }
+    );
+
+    it("any other 409 is final", async () => {
+      const { s, nj, c } = covalidated();
+      nj.allocateExternalParty.mockRejectedValue(http409("SOME_OTHER_CONFLICT"));
+      const a = await build(s);
+      const r = await fin(a);
+      expect(r.statusCode).toBe(502);
+      expect(c.allocateExternalParty).not.toHaveBeenCalled();
+      await a.close();
+    });
+  });
+
+  describe("activation", () => {
+    it("waits for the party to turn active, then continues", async () => {
+      const { s, c } = covalidated();
+      c.getPartyDetails
+        .mockResolvedValueOnce(undefined)
+        .mockRejectedValueOnce(new Error("blip"))
+        .mockResolvedValueOnce({ party: PARTY, isLocal: false })
+        .mockResolvedValue({ party: PARTY, isLocal: true });
+      const a = await build(s);
+      expect((await fin(a)).statusCode).toBe(200);
+      expect(c.getPartyDetails).toHaveBeenCalledTimes(4);
+      await a.close();
+    });
+
+    it("R6: never active: 503 + Retry-After, and the log names the party, the hosts and the last error", async () => {
+      const { s, c, recordCovalidation } = covalidated();
+      // readable until our allocate went through, then down
+      c.getPartyDetails.mockImplementation(async () => {
+        if (!allocated(c)) return undefined;
+        throw new Error("participant down");
+      });
+      const { a, lines } = await buildLogged(s);
+      const r = await fin(a);
+      expect(r.statusCode).toBe(503);
+      expect(r.headers["retry-after"]).toBe("5");
+      expect(c.grantUserRights).not.toHaveBeenCalled();
+      const line = lines.find((l) => l.msg === "onboard/finalize: co-validated party not active in time");
+      expect(line).toMatchObject({ party: PARTY, lastErr: "participant down" });
+      expect(line!.hosts).toEqual(["nodejumper-main-1", "qasara-validator-1"]);
+      expect(outcomes(recordCovalidation)).toEqual(expect.arrayContaining(["activation_timeout", "pending"]));
+      await a.close();
+    });
+
+    it("a pending finalize reserves no starter grant, and the same bundle finishes on the retry", async () => {
+      const store = createInMemoryFaucetStore();
+      const submit = vi.fn().mockResolvedValue({ updateId: "u-grant", offset: 1, events: [] });
+      const { s, c } = covalidated({
+        faucet: { store, amountCc: "1", maxPerIp: 5, dailyBudgetCc: "10", lifetimeCapCc: "25", windowMs: 86_400_000, onOnboard: true },
+      });
+      (c as unknown as Record<string, unknown>).submitAndWaitForTransaction = submit;
+      localAfterAllocate(c, false);
+      const a = await build(s);
+      expect((await fin(a)).statusCode).toBe(503);
+      expect(await store.hasClaimed(PARTY)).toBe(false);
+      expect(submit).not.toHaveBeenCalled();
+      localAfterAllocate(c, true);
+      const r = await finOnly(a);
+      expect(r.statusCode).toBe(200);
+      expect(r.json().starterGrant).toMatchObject({ status: "scheduled" });
+      await a.close();
+    });
+  });
+
+  describe("the whole finalize ends inside its budget", () => {
+    it("a hanging activation look is 503, not a long wait", async () => {
+      const { s, c } = covalidated();
+      s.covalidation!.totalBudgetMs = 150;
+      s.covalidation!.activationTimeoutMs = 30_000;
+      c.getPartyDetails.mockReturnValue(new Promise(() => {}));
+      const a = await build(s);
+      const t0 = Date.now();
+      const r = await fin(a);
+      expect(Date.now() - t0).toBeLessThan(2000);
+      expect(r.statusCode).toBe(503);
+      await a.close();
+    });
+
+    it("an already spent budget stops before our participant is asked to allocate", async () => {
+      const { s, c } = covalidated();
+      s.covalidation!.totalBudgetMs = -1;
+      const a = await build(s);
+      expect((await fin(a)).statusCode).toBe(503);
+      expect(c.allocateExternalParty).not.toHaveBeenCalled();
+      await a.close();
+    });
+
+    it("a caller that has hung up gets no starter grant reserved", async () => {
+      const store = createInMemoryFaucetStore();
+      const submit = vi.fn().mockResolvedValue({ updateId: "u-grant", offset: 1, events: [] });
+      const { s, c } = covalidated({
+        faucet: { store, amountCc: "1", maxPerIp: 5, dailyBudgetCc: "10", lifetimeCapCc: "25", windowMs: 86_400_000, onOnboard: true },
+      });
+      (c as unknown as Record<string, unknown>).submitAndWaitForTransaction = submit;
+      const gone = Fastify();
+      gone.addHook("onRequest", async (req) => {
+        if (req.url.endsWith("/finalize")) Object.defineProperty(req.raw.socket, "destroyed", { value: true });
+      });
+      await registerWalletRoutes(gone, s);
+      const r = await fin(gone);
+      expect(r.json()).toEqual({ party: PARTY, covalidation: true });
+      expect(await store.hasClaimed(PARTY)).toBe(false);
+      expect(submit).not.toHaveBeenCalled();
+      await gone.close();
+    });
+  });
+
+  describe("R5: the co-host breaker", () => {
+    it("after 3 failed finalizes in a row prepare stops offering co-validation (single-host topology), already staged bundles still finalize", async () => {
+      let now = 1_000_000;
+      const breaker = new CoHostBreaker(() => now);
+      const { s, qa, c, recordCovalidation } = covalidated({}, breaker);
+      const { a, lines } = await buildLogged(s);
+      // one bundle staged before the trouble
+      await prep(a, { capabilities: [CAP] });
+      qa.allocateExternalParty.mockRejectedValue(http(503));
+      for (let i = 0; i < 3; i++) expect((await finOnly(a)).statusCode).toBe(503);
+      expect(breaker.isOpen()).toBe(true);
+      expect(lines.some((l) => String(l.msg).includes("not offered for 10 minutes"))).toBe(true);
+      expect(outcomes(recordCovalidation)).toContain("breaker_open");
+      // a wallet that asks now gets the single-host topology
+      c.generateExternalPartyTopology!.mockClear();
+      expect((await prep(a, { capabilities: [CAP] })).statusCode).toBe(200);
+      expect(c.generateExternalPartyTopology).toHaveBeenCalledWith(
+        expect.not.objectContaining({ otherConfirmingParticipantUids: expect.anything() })
+      );
+      // the staged bundle still goes through once the co-host is back
+      qa.allocateExternalParty.mockResolvedValue({ partyId: PARTY });
+      expect((await finOnly(a)).statusCode).toBe(200);
+      // ten minutes later co-validation is offered again
+      now += 10 * 60_000 + 1;
+      c.generateExternalPartyTopology!.mockClear();
+      await prep(a, { capabilities: [CAP] });
+      expect(c.generateExternalPartyTopology).toHaveBeenCalledWith(
+        expect.objectContaining({ otherConfirmingParticipantUids: [NJ, QA] })
+      );
+      await a.close();
+    });
+
+    it("a success in between resets the count", async () => {
+      const breaker = new CoHostBreaker();
+      const { s, qa } = covalidated({}, breaker);
+      const a = await build(s);
+      qa.allocateExternalParty.mockRejectedValueOnce(http(503)).mockRejectedValueOnce(http(503));
+      await fin(a);
+      await finOnly(a);
+      expect((await finOnly(a)).statusCode).toBe(200);
+      qa.allocateExternalParty.mockRejectedValueOnce(http(503));
+      await fin(a);
+      expect(breaker.isOpen()).toBe(false);
+      await a.close();
+    });
+  });
+
+  describe("R7 and R5/log: what a co-host says stays in our log", () => {
+    it("a refusal names the host by label and the Canton id in the log, never the partner's text in the answer", async () => {
+      const { s, qa, recordCovalidation, recordRelayError } = covalidated();
+      qa.allocateExternalParty.mockRejectedValue(http(403, "PERMISSION_DENIED", "PARTNER-SECRET-DETAIL"));
+      const { a, lines } = await buildLogged(s);
+      const r = await fin(a);
+      expect(r.statusCode).toBe(502);
+      expect(r.json()).toEqual({ error: "covalidation_host_error", host: "qasara-validator-1" });
+      expect(r.body).not.toContain("PARTNER-SECRET-DETAIL");
+      expect(r.body).not.toContain(QA);
+      const line = lines.find((l) => l.msg === "onboard/finalize: co-host allocate failed");
+      expect(line).toMatchObject({ coHost: "qasara-validator-1", coHostUid: QA, cantonErrorId: "PERMISSION_DENIED", party: PARTY });
+      expect(String(line!.partnerText)).toContain("PARTNER-SECRET-DETAIL");
+      expect(recordCovalidation).toHaveBeenCalledWith("host_error", "qasara-validator-1");
+      expect(recordRelayError).toHaveBeenCalledWith("onboard/finalize:co-host-allocate", "server");
+      await a.close();
+    });
+
+    it("our own node failing is counted as node2_error", async () => {
+      const { s, c, recordCovalidation } = covalidated();
+      c.allocateExternalParty.mockRejectedValue(http(503));
+      const a = await build(s);
+      await fin(a);
+      expect(outcomes(recordCovalidation)).toContain("node2_error");
+      await a.close();
+    });
+  });
+
+  describe("the signature is checked before any charge, any partner call, any breaker count", () => {
+    const badSigs: Array<[string, () => unknown[]]> = [
+      ["none", () => []],
+      ["two", () => [goodSig(), goodSig()]],
+      ["signed by another fingerprint", () => [goodSig({ signedBy: "fp-other" })]],
+      ["another format", () => [goodSig({ format: "F" })]],
+      ["another algorithm spec", () => [goodSig({ signingAlgorithmSpec: "A" })]],
+      ["garbage bytes", () => [goodSig({ signature: "AAAA" })]],
+      ["not base64 text", () => [goodSig({ signature: 42 })]],
+      [
+        "another key's signature",
+        () => [goodSig({ signature: cryptoSign(null, Buffer.from(MULTI_HASH, "base64"), generateKeyPairSync("ed25519").privateKey).toString("base64") })],
+      ],
+      [
+        "a signature of another hash",
+        () => [goodSig({ signature: cryptoSign(null, Buffer.from("other-hash"), keys.privateKey).toString("base64") })],
+      ],
+    ];
+    it.each(badSigs)("%s: 400 invalid_signature, no charge, no partner call, no breaker", async (_n, make) => {
+      const breaker = new CoHostBreaker();
+      const { s, nj, qa, c } = covalidated({ onboardRateMaxGlobal: 1 }, breaker);
+      const a = await build(s);
+      await prep(a, { capabilities: [CAP] });
+      for (let i = 0; i < 5; i++) {
+        const r = await finOnly(a, { ...finalizeBody, multiHashSignatures: make() });
+        expect(r.statusCode).toBe(i < 5 ? 400 : 429);
+        // (an empty list is already a malformed body)
+        if (r.statusCode === 400 && _n !== "none") expect(r.json()).toEqual({ error: "invalid_signature" });
+      }
+      for (const h of [nj, qa, c]) expect(h.allocateExternalParty).not.toHaveBeenCalled();
+      expect(breaker.isOpen()).toBe(false);
+      // nothing was charged: the honest finalize of a budget of one still passes
+      expect((await finOnly(a)).statusCode).toBe(200);
+      await a.close();
+    });
+
+    it("the attempts cap counts them", async () => {
+      const { s } = covalidated();
+      const a = await build(s);
+      await prep(a, { capabilities: [CAP] });
+      const codes: number[] = [];
+      for (let i = 0; i < 14; i++) codes.push((await finOnly(a, { ...finalizeBody, multiHashSignatures: [goodSig({ signedBy: "x" })] })).statusCode);
+      expect(codes.slice(0, 12).every((c) => c === 400)).toBe(true);
+      expect(codes[12]).toBe(429);
+      await a.close();
+    });
+
+    it("what the partners get is a canonical signature the relay built, not the caller's object", async () => {
+      const { s, nj, c } = covalidated();
+      const a = await build(s);
+      const r = await fin(a, { ...finalizeBody, multiHashSignatures: [{ ...goodSig(), extra: "sneaky", __proto: { x: 1 } }] });
+      expect(r.statusCode).toBe(200);
+      for (const call of [nj.allocateExternalParty.mock.calls[0]![0], c.allocateExternalParty.mock.calls[0]![0]]) {
+        expect((call as { multiHashSignatures: unknown[] }).multiHashSignatures).toEqual([goodSig()]);
+      }
+      await a.close();
+    });
+
+    it("a key in any other format gets the single-host topology (the signature could not be checked)", async () => {
+      const { s, c } = covalidated();
+      const a = await build(s);
+      await a.inject({
+        method: "POST",
+        url: "/v1/wallet/onboard/prepare",
+        payload: { publicKey: { ...cvPk.publicKey, format: "OTHER" }, partyHint: "agent", capabilities: [CAP] },
+      });
+      await a.inject({
+        method: "POST",
+        url: "/v1/wallet/onboard/prepare",
+        payload: { publicKey: { ...cvPk.publicKey, keySpec: "OTHER" }, partyHint: "agent", capabilities: [CAP] },
+      });
+      for (const call of c.generateExternalPartyTopology!.mock.calls) {
+        expect(call[0]).toEqual(expect.not.objectContaining({ otherConfirmingParticipantUids: expect.anything() }));
+      }
+      await a.close();
+    });
+  });
+
+  describe("the breaker counts host-level failures only", () => {
+    it.each([
+      ["a 400", () => http(400, "INVALID_ARGUMENT")],
+      ["a 409", () => http409("SOME_CONFLICT")],
+      ["a 422", () => http(422)],
+    ])("%s from a co-host: final 502, never counted", async (_n, err) => {
+      const breaker = new CoHostBreaker();
+      const { s, qa } = covalidated({}, breaker);
+      qa.allocateExternalParty.mockRejectedValue(err());
+      const a = await build(s);
+      await prep(a, { capabilities: [CAP] });
+      for (let i = 0; i < 6; i++) expect((await finOnly(a)).statusCode).toBe(502);
+      expect(breaker.isOpen()).toBe(false);
+      await a.close();
+    });
+
+    it.each([
+      ["a 401", () => http(401)],
+      ["a 403", () => http(403)],
+      ["a 404", () => http(404)],
+      ["a 503", () => http(503)],
+      ["a timeout", () => timeoutErr()],
+    ])("%s from a co-host counts: 3 in a row open the breaker", async (_n, err) => {
+      const breaker = new CoHostBreaker();
+      const { s, qa } = covalidated({}, breaker);
+      qa.allocateExternalParty.mockRejectedValue(err());
+      const a = await build(s);
+      await prep(a, { capabilities: [CAP] });
+      for (let i = 0; i < 3; i++) await finOnly(a);
+      expect(breaker.isOpen()).toBe(true);
+      await a.close();
+    });
+
+    it("an activation timeout counts once, when our allocate was fresh in that finalize; retries of it do not", async () => {
+      const breaker = new CoHostBreaker();
+      const failures = vi.spyOn(breaker, "recordFailure");
+      const { s, c } = covalidated({}, breaker);
+      quick(s);
+      localAfterAllocate(c, false);
+      const a = await build(s);
+      expect((await fin(a)).statusCode).toBe(503); // fresh allocate, never active
+      expect(failures).toHaveBeenCalledTimes(1);
+      for (let i = 0; i < 4; i++) expect((await finOnly(a)).statusCode).toBe(503); // waiting on the same party
+      expect(failures).toHaveBeenCalledTimes(1);
+      expect(breaker.isOpen()).toBe(false);
+      await a.close();
+    });
+  });
+
+  describe("charged once per party, across re-prepares", () => {
+    it("a re-prepare of the same party is not charged again, and not refused by the limits", async () => {
+      const { s, c } = covalidated({ onboardRateMaxGlobal: 1, onboardRateMaxPerIp: 1, onboardDailyMax: 1 });
+      localAfterAllocate(c, false);
+      const a = await build(s);
+      expect((await fin(a)).statusCode).toBe(503);
+      for (let i = 0; i < 3; i++) {
+        await prep(a, { capabilities: [CAP] }); // the same party again (a re-prepare)
+        expect((await finOnly(a)).statusCode).toBe(503); // not 429
+      }
+      localAfterAllocate(c, true);
+      expect((await finOnly(a)).statusCode).toBe(200);
+      await a.close();
+    });
+
+    it("success ends the record: the next onboarding of that party is a new charge", async () => {
+      const { s } = covalidated({ onboardRateMaxGlobal: 1 });
+      const a = await build(s);
+      expect((await fin(a)).statusCode).toBe(200);
+      expect((await fin(a)).statusCode).toBe(429);
+      await a.close();
+    });
+
+    it("a refusal for good that sent no round refunds and ends the record", async () => {
+      const { s, c } = covalidated({ onboardRateMaxGlobal: 1 });
+      s.covalidation!.partyLookMs = 20;
+      c.getPartyDetails.mockResolvedValue({ party: PARTY, isLocal: false }); // found, not local, never ours
+      const a = await build(s);
+      expect((await fin(a)).statusCode).toBe(409); // hosted elsewhere, no round
+      expect((await fin(a, otherParty(c))).statusCode).toBe(409); // its charge fits: the first came back
+      await a.close();
+    });
+  });
+
+  describe("single-host finalize: an allocation already done is pending, not an error", () => {
+    it.each(["EXTERNAL_PARTY_ALREADY_EXISTS", "TOPOLOGY_MAPPING_ALREADY_EXISTS"])("%s", async (id) => {
+      const s = svc();
+      (s.client as unknown as Record<string, ReturnType<typeof vi.fn>>).allocateExternalParty = vi.fn().mockRejectedValue(http409(id));
+      const a = await build(s);
+      const r = await a.inject({
+        method: "POST",
+        url: "/v1/wallet/onboard/finalize",
+        payload: { onboardingTransactions: ["tx1"], multiHashSignatures: [goodSig()] },
+      });
+      expect(r.statusCode).toBe(503);
+      expect(r.json()).toEqual({ error: "covalidation_pending" });
+      expect(r.headers["retry-after"]).toBe("5");
+      await a.close();
+    });
+  });
+
+  describe("the party charge skips only the daily spend", () => {
+    it("a retry is not limited by the first-send cap (2 here) but by its own: one wallet's worth, 12 a minute", async () => {
+      const { s, nj, c } = covalidated({ onboardRateMaxPerIp: 2 });
+      quick(s);
+      localAfterAllocate(c, false);
+      const a = await build(s);
+      expect((await fin(a)).statusCode).toBe(503); // the paid first send
+      const codes: number[] = [];
+      for (let i = 0; i < 14; i++) {
+        codes.push((await finOnly(a)).statusCode);
+        await a.inject({ method: "POST", url: "/v1/wallet/onboard/prepare", payload: { ...cvPk, capabilities: [CAP] } }).catch(() => undefined);
+      }
+      // (the re-prepares past the prepare cap of 2 are refused, so the same bundle goes on: its own cap is 12 sends)
+      expect(codes.filter((c2) => c2 === 503).length).toBeGreaterThan(2);
+      expect(codes.filter((c2) => c2 === 503).length).toBeLessThanOrEqual(12);
+      expect(codes.at(-1)).toBe(429);
+      expect(nj.allocateExternalParty).toHaveBeenCalledTimes(1); // the retries only waited: no round
+      await a.close();
+    });
+
+    it("the per-IP retry limit holds across re-prepares: 12 retries a minute, then 429 and no co-host call", async () => {
+      const { s, nj, c } = covalidated({ onboardRateMaxGlobal: 1 });
+      quick(s);
+      localAfterAllocate(c, false);
+      const a = await build(s);
+      expect((await fin(a)).statusCode).toBe(503);
+      const codes: number[] = [];
+      for (let i = 0; i < 14; i++) {
+        await prep(a, { capabilities: [CAP] });
+        codes.push((await finOnly(a)).statusCode);
+      }
+      expect(codes.filter((c2) => c2 === 503)).toHaveLength(12);
+      expect(codes.filter((c2) => c2 === 429)).toHaveLength(2);
+      expect(nj.allocateExternalParty).toHaveBeenCalledTimes(1);
+      await a.close();
+    });
+
+    it("the cap counts rounds sent to the partners, not finalizes: 503s that reached nobody do not lock a wallet out", async () => {
+      const { s, nj, c } = covalidated({ onboardRateMaxGlobal: 1 });
+      quick(s);
+      localAfterAllocate(c, false);
+      const a = await build(s);
+      expect((await fin(a)).statusCode).toBe(503); // one round
+      vi.useFakeTimers({ toFake: ["Date"], shouldAdvanceTime: true });
+      try {
+        for (let i = 0; i < 40; i++) {
+          vi.advanceTimersByTime(61_000); // a fresh minute each time; waiting finalizes need no round
+          await prep(a, { capabilities: [CAP] });
+          expect((await finOnly(a)).statusCode).toBe(503);
+        }
+        expect(nj.allocateExternalParty).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.useRealTimers();
+      }
+      await a.close();
+    });
+
+    it("rounds are spaced: the next round of a party comes no sooner than 5 s, with Retry-After for the rest", async () => {
+      const { s, nj, c } = covalidated();
+      s.covalidation!.roundSpacingMs = 5_000;
+      quick(s);
+      c.getPartyDetails.mockResolvedValue(undefined); // never listed: every finalize wants a round
+      const a = await build(s);
+      expect((await fin(a)).statusCode).toBe(503); // round 1, activation never sees it
+      const r = await finOnly(a);
+      expect(r.statusCode).toBe(503);
+      expect(r.json()).toEqual({ error: "covalidation_pending" });
+      expect(Number(r.headers["retry-after"])).toBeGreaterThanOrEqual(1);
+      expect(Number(r.headers["retry-after"])).toBeLessThanOrEqual(5);
+      expect(nj.allocateExternalParty).toHaveBeenCalledTimes(1);
+      await a.close();
+    });
+
+    it("30 rounds in a sliding hour, then 429 covalidation_retry_limit with Retry-After for when a slot frees", async () => {
+      vi.useFakeTimers({ toFake: ["Date"], shouldAdvanceTime: true });
+      try {
+        const { s, nj, c } = covalidated();
+        s.covalidation!.partyRoundsPerHour = 3;
+        quick(s);
+        c.getPartyDetails.mockResolvedValue(undefined);
+        const a = await build(s);
+        const out: Array<[number, unknown, unknown]> = [];
+        for (let i = 0; i < 5; i++) {
+          vi.advanceTimersByTime(61_000);
+          await prep(a, { capabilities: [CAP] });
+          const r = await finOnly(a);
+          out.push([r.statusCode, r.json(), r.headers["retry-after"]]);
+        }
+        expect(out.slice(0, 3).map((o) => o[0])).toEqual([503, 503, 503]);
+        expect(out[3]![0]).toBe(429);
+        expect(out[3]![1]).toEqual({ error: "covalidation_retry_limit" });
+        expect(Number(out[3]![2])).toBeGreaterThan(60);
+        expect(nj.allocateExternalParty).toHaveBeenCalledTimes(3);
+        vi.advanceTimersByTime(3_600_000); // the hour moves on: a slot is free again
+        await prep(a, { capabilities: [CAP] });
+        expect((await finOnly(a)).statusCode).toBe(503);
+        expect(nj.allocateExternalParty).toHaveBeenCalledTimes(4);
+        await a.close();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("two first finalizes of one party racing pay once", async () => {
+      const { s, c } = covalidated({ onboardRateMaxGlobal: 1 });
+      quick(s);
+      localAfterAllocate(c, false);
+      const a = await build(s);
+      await prep(a, { capabilities: [CAP] });
+      const [x, y] = await Promise.all([finOnly(a), finOnly(a)]);
+      expect([x.statusCode, y.statusCode]).toEqual([503, 503]); // not a 429 for the second
+      await a.close();
+    });
+  });
+
+  describe("the partners' budget", () => {
+    it("20 rounds a minute in all, 5 of them kept for trusted callers: untrusted get 15, trusted still get the rest", async () => {
+      const breaker = new CoHostBreaker();
+      const failures = vi.spyOn(breaker, "recordFailure");
+      const { s, nj, c } = covalidated({ trustedKeys: [TRUSTED_KEY] }, breaker);
+      s.covalidation!.roundsPerMinute = 4;
+      s.covalidation!.roundsReservedForTrusted = 2;
+      quick(s);
+      c.getPartyDetails.mockResolvedValue(undefined); // every finalize wants a round
+      const a = await build(s);
+      await prep(a, { capabilities: [CAP] });
+      const codes: number[] = [];
+      for (let i = 0; i < 4; i++) {
+        const r = await finOnly(a);
+        codes.push(r.statusCode);
+        expect(r.json()).toEqual({ error: "covalidation_pending" });
+      }
+      expect(nj.allocateExternalParty).toHaveBeenCalledTimes(2); // untrusted: 4 - 2 reserved
+      // a trusted caller still has room
+      const t = await a.inject({ method: "POST", url: "/v1/wallet/onboard/finalize", payload: finalizeBody, headers: trusted });
+      expect(t.statusCode).toBe(503);
+      expect(nj.allocateExternalParty).toHaveBeenCalledTimes(3);
+      await a.inject({ method: "POST", url: "/v1/wallet/onboard/finalize", payload: finalizeBody, headers: trusted });
+      expect(nj.allocateExternalParty).toHaveBeenCalledTimes(4);
+      await a.inject({ method: "POST", url: "/v1/wallet/onboard/finalize", payload: finalizeBody, headers: trusted });
+      expect(nj.allocateExternalParty).toHaveBeenCalledTimes(4); // all four rounds used
+      // over the budget is only ever pending: the four rounds' own activation timeouts count, the denials do not
+      expect(failures).toHaveBeenCalledTimes(4);
+      await a.close();
+    });
+
+    it("one finalize in flight per party: another answers pending at once, with no round, no charge and no attempt counted", async () => {
+      const { s, nj, c } = covalidated({ onboardRateMaxGlobal: 1 });
+      let release!: () => void;
+      nj.allocateExternalParty.mockReturnValueOnce(new Promise((res) => { release = () => res({ partyId: PARTY }); }));
+      const a = await build(s);
+      await prep(a, { capabilities: [CAP] });
+      const first = finOnly(a); // holds the party in flight
+      await new Promise((r) => setTimeout(r, 30));
+      const second = await finOnly(a);
+      expect(second.statusCode).toBe(503);
+      expect(second.json()).toEqual({ error: "covalidation_pending" });
+      expect(second.headers["retry-after"]).toBe("5");
+      release();
+      expect((await first).statusCode).toBe(200);
+      expect(nj.allocateExternalParty).toHaveBeenCalledTimes(1);
+      expect(c.allocateExternalParty).toHaveBeenCalledTimes(1);
+      await a.close();
+    });
+
+    it("a co-host 429 is pending and never counts toward the breaker", async () => {
+      const breaker = new CoHostBreaker();
+      const { s, qa } = covalidated({}, breaker);
+      qa.allocateExternalParty.mockRejectedValue(http(429));
+      const a = await build(s);
+      await prep(a, { capabilities: [CAP] });
+      for (let i = 0; i < 5; i++) expect((await finOnly(a)).statusCode).toBe(503);
+      expect(breaker.isOpen()).toBe(false);
+      await a.close();
+    });
+  });
+
+  describe("the signature's spelling", () => {
+    const sigText = goodSig().signature;
+    it.each([
+      ["a junk suffix", sigText + "AAAA"],
+      ["trailing newline", sigText + "\n"],
+      ["no padding", sigText.replace(/=+$/, "")],
+      ["a leading space", " " + sigText],
+    ])("%s: 400 invalid_signature, no charge, no co-host call", async (_n, signature) => {
+      const { s, nj, c } = covalidated({ onboardRateMaxGlobal: 1 });
+      const a = await build(s);
+      await prep(a, { capabilities: [CAP] });
+      const r = await finOnly(a, { ...finalizeBody, multiHashSignatures: [goodSig({ signature })] });
+      expect(r.statusCode).toBe(400);
+      expect(r.json()).toEqual({ error: "invalid_signature" });
+      expect(nj.allocateExternalParty).not.toHaveBeenCalled();
+      expect(c.allocateExternalParty).not.toHaveBeenCalled();
+      expect((await finOnly(a)).statusCode).toBe(200); // the budget of one is untouched
+      await a.close();
+    });
+  });
+
+  describe("a party hosted on another participant", () => {
+    const already = () => http409("EXTERNAL_PARTY_ALREADY_EXISTS");
+
+    it("our node says it exists but it never turns local: final 409 party_hosted_elsewhere, refunded, no breaker count", async () => {
+      const breaker = new CoHostBreaker();
+      const { s, c, recordCovalidation } = covalidated({ onboardRateMaxGlobal: 1 }, breaker);
+      s.covalidation!.partyLookMs = 30;
+      c.allocateExternalParty.mockRejectedValue(already());
+      localAfterAllocate(c, false);
+      const a = await build(s);
+      for (let i = 0; i < 5; i++) {
+        const r = await fin(a); // the budget of one proves the refund each time
+        expect(r.statusCode).toBe(409);
+        expect(r.json()).toEqual({ error: "party_hosted_elsewhere" });
+      }
+      expect(breaker.isOpen()).toBe(false);
+      expect(c.grantUserRights).not.toHaveBeenCalled();
+      expect(outcomes(recordCovalidation)).toContain("party_hosted_elsewhere");
+      await a.close();
+    });
+
+    it("our participant is asked first: a local party is done with no round to the partners", async () => {
+      const { s, nj, qa, c } = covalidated();
+      c.getPartyDetails.mockReset();
+      c.getPartyDetails.mockResolvedValue({ party: PARTY, isLocal: true });
+      const a = await build(s);
+      const r = await fin(a);
+      expect(r.statusCode).toBe(200);
+      expect(r.json()).toEqual({ party: PARTY, covalidation: true });
+      for (const h of [nj, qa, c]) expect(h.allocateExternalParty).not.toHaveBeenCalled();
+      await a.close();
+    });
+
+    it("found but not local, and never ours: final 409 with no round sent, no breaker count", async () => {
+      const breaker = new CoHostBreaker();
+      const { s, nj, qa, c } = covalidated({}, breaker);
+      c.getPartyDetails.mockReset();
+      c.getPartyDetails.mockResolvedValue({ party: PARTY, isLocal: false });
+      const a = await build(s);
+      for (let i = 0; i < 4; i++) expect((await fin(a)).statusCode).toBe(409);
+      for (const h of [nj, qa, c]) expect(h.allocateExternalParty).not.toHaveBeenCalled();
+      expect(breaker.isOpen()).toBe(false);
+      await a.close();
+    });
+
+    it("a read error is pending, never a final answer, and takes no round", async () => {
+      const { s, nj, c } = covalidated();
+      c.getPartyDetails.mockReset();
+      c.getPartyDetails.mockRejectedValue(http(500));
+      const a = await build(s);
+      const r = await fin(a);
+      expect(r.statusCode).toBe(503);
+      expect(r.json()).toEqual({ error: "covalidation_pending" });
+      expect(nj.allocateExternalParty).not.toHaveBeenCalled();
+      await a.close();
+    });
+
+    it("after 'already there' at our node, a failing read is pending, not a final 409", async () => {
+      const { s, c } = covalidated();
+      s.covalidation!.partyLookMs = 30;
+      c.allocateExternalParty.mockRejectedValue(already());
+      c.getPartyDetails.mockReset();
+      c.getPartyDetails.mockResolvedValueOnce(undefined).mockRejectedValue(http(500));
+      const a = await build(s);
+      expect((await fin(a)).statusCode).toBe(503);
+      await a.close();
+    });
+
+    it("hosted elsewhere found AFTER a round is not given back: no free replay", async () => {
+      const { s, c } = covalidated({ onboardRateMaxGlobal: 1 });
+      s.covalidation!.partyLookMs = 30;
+      c.allocateExternalParty.mockRejectedValue(already());
+      c.getPartyDetails.mockReset();
+      c.getPartyDetails.mockResolvedValue(undefined); // never listed, never local
+      const a = await build(s);
+      const r = await fin(a);
+      expect(r.statusCode).toBe(409);
+      expect(r.json()).toEqual({ error: "party_hosted_elsewhere" });
+      // the daily slot stayed spent: another party's finalize finds the budget gone
+      expect((await fin(a, otherParty(c))).statusCode).toBe(429);
+      await a.close();
+    });
+
+    it("listed but not local and no record of ours (a restart forgot it): waits, and done once local, no round", async () => {
+      const { s, c, nj } = covalidated();
+      c.getPartyDetails.mockReset();
+      // first look: listed, not local; then it turns local during the wait
+      c.getPartyDetails.mockResolvedValueOnce({ party: PARTY, isLocal: false }).mockResolvedValue({ party: PARTY, isLocal: true });
+      const a = await build(s);
+      const r = await fin(a);
+      expect(r.statusCode).toBe(200);
+      expect(nj.allocateExternalParty).not.toHaveBeenCalled();
+      await a.close();
+    });
+
+    it("listed, never local, no record of ours: 409 party_hosted_elsewhere only after the wait", async () => {
+      const { s, c, nj } = covalidated();
+      c.getPartyDetails.mockReset();
+      c.getPartyDetails.mockResolvedValue({ party: PARTY, isLocal: false });
+      const a = await build(s);
+      const t0 = Date.now();
+      const r = await fin(a);
+      expect(r.statusCode).toBe(409);
+      expect(r.json()).toEqual({ error: "party_hosted_elsewhere" });
+      expect(Date.now() - t0).toBeGreaterThanOrEqual(s.covalidation!.activationTimeoutMs - 50);
+      expect(nj.allocateExternalParty).not.toHaveBeenCalled();
+      await a.close();
+    });
+
+    it("it exists and is local here (a lost answer): carries on to done", async () => {
+      const { s, c } = covalidated();
+      c.allocateExternalParty.mockRejectedValue(already());
+      c.getPartyDetails.mockReset();
+      c.getPartyDetails.mockResolvedValueOnce(undefined).mockResolvedValue({ party: PARTY, isLocal: true });
+      const a = await build(s);
+      expect((await fin(a)).statusCode).toBe(200);
+      await a.close();
+    });
+
+    it("our own earlier fresh allocate that is still activating is pending, not hosted elsewhere", async () => {
+      const { s, c } = covalidated();
+      quick(s);
+      s.covalidation!.partyLookMs = 30;
+      localAfterAllocate(c, false);
+      const a = await build(s);
+      expect((await fin(a)).statusCode).toBe(503); // fresh allocate, not active yet
+      c.allocateExternalParty.mockRejectedValue(already());
+      expect((await finOnly(a)).statusCode).toBe(503); // "already there" is ours
+      await a.close();
+    });
+
+    it("the breaker counts an activation timeout only when our allocate was fresh in that finalize", async () => {
+      const breaker = new CoHostBreaker();
+      const { s, c } = covalidated({}, breaker);
+      quick(s);
+      s.covalidation!.partyLookMs = 30;
+      localAfterAllocate(c, false);
+      const a = await build(s);
+      expect((await fin(a)).statusCode).toBe(503); // fresh: counts 1
+      c.allocateExternalParty.mockRejectedValue(already());
+      for (let i = 0; i < 6; i++) expect((await finOnly(a)).statusCode).toBe(503); // not fresh: none
+      expect(breaker.isOpen()).toBe(false);
+      await a.close();
+    });
+  });
+
+  describe("GET /v1/wallet/onboard/status", () => {
+    it("says whether the party is active on our participant", async () => {
+      const { s, c } = covalidated();
+      const a = await build(s);
+      const get = (party: string) => a.inject({ method: "GET", url: `/v1/wallet/onboard/status?party=${encodeURIComponent(party)}` });
+      c.getPartyDetails.mockResolvedValue({ party: PARTY, isLocal: true });
+      expect((await get(PARTY)).json()).toEqual({ party: PARTY, active: true });
+      c.getPartyDetails.mockResolvedValue({ party: PARTY, isLocal: false });
+      expect((await get(PARTY)).json()).toEqual({ party: PARTY, active: false });
+      c.getPartyDetails.mockResolvedValue(undefined);
+      expect((await get(PARTY)).json()).toEqual({ party: PARTY, active: false });
+      await a.close();
+    });
+
+    it("refuses a malformed party without asking the participant, and answers an error as an error", async () => {
+      const { s, c } = covalidated();
+      const a = await build(s);
+      for (const bad of ["", "agent", "agent::zz", "a b::1220" + "ab".repeat(32)]) {
+        const r = await a.inject({ method: "GET", url: `/v1/wallet/onboard/status?party=${encodeURIComponent(bad)}` });
+        expect(r.statusCode).toBe(400);
+      }
+      expect((await a.inject({ method: "GET", url: "/v1/wallet/onboard/status" })).statusCode).toBe(400);
+      expect(c.getPartyDetails).not.toHaveBeenCalled();
+      c.getPartyDetails.mockRejectedValue(http(500));
+      const r = await a.inject({ method: "GET", url: `/v1/wallet/onboard/status?party=${encodeURIComponent(PARTY)}` });
+      expect(r.statusCode).toBeGreaterThanOrEqual(500);
+      await a.close();
+    });
+
+    it("is behind the wallet api key when one is set", async () => {
+      const { s } = covalidated({ agentWalletApiKey: "secret" });
+      const a = await build(s);
+      const r = await a.inject({ method: "GET", url: `/v1/wallet/onboard/status?party=${encodeURIComponent(PARTY)}` });
+      expect(r.statusCode).toBe(401);
+      await a.close();
+    });
   });
 });
 

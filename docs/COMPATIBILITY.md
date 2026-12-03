@@ -80,6 +80,41 @@ The facilitator (`@ftptech/x402-canton-facilitator`) is not on npm. It ships as 
 | agent-wallet `tc` (Tradecraft queued mode) | only with `CANTON_X402_WALLET_SUBMIT_CHOICES`, `_SUBMIT_CREATE_TEMPLATES` and `_READ_IDS` set |
 | express before 0.2.9, next before 0.2.8 | need `CANTON_X402_SETTLE_ANSWERS=legacy`: their retry of the same payment depends on the legacy answers |
 
+### Co-validated onboarding (agent-wallet 2.12.0)
+
+| Wallet | Relay | Result |
+| --- | --- | --- |
+| 2.12.0 or later | with `CANTON_X402_COVALIDATORS` and the same host set | party hosted on three participants, threshold 2; finalize answers `covalidation: true` |
+| 2.12.0 or later | without it, or with another host set | normal single host; nothing to resume, no error |
+| 2.11.x or earlier | any | normal single host. A relay never offers co-validation to a wallet that does not send the capability `covalidation-v1:<hash>` |
+
+New relay answers on `POST /v1/wallet/onboard/finalize` (all with `covalidation: true` in the body of a 200):
+
+| Answer | Meaning | The wallet |
+| --- | --- | --- |
+| `409 covalidation_disabled` | co-validation is off on this relay (the kill switch) | prepares again once with the same key and hint; the single-host bundle it gets passes the MainNet check and finishes with no echo |
+| `409 covalidation_unknown_bundle` | the relay did not prepare this bundle (restart, 15 minutes) | prepares again with the same key and hint, once (either 409 uses that one re-prepare) |
+| `400 invalid_signature` | the signature is not the wallet key's over the prepared multiHash (checked before any charge or partner call) | stops |
+| `503 covalidation_pending` + `Retry-After` | another finalize of this party is in flight, the party's next round is under 5 s after its last, a co-host or our participant is slow, the party is not active yet, or (single host) the allocation is already done | waits, asks `GET /v1/wallet/onboard/status` (active: done), then sends the same finalize again, up to 6 sends; a `429` after a `503` is retried too |
+| `502 covalidation_host_error` + `host` | a co-host refused for good | stops; the key stays pending |
+| `429 covalidation_retry_limit` | one bundle sent more than 12 signatures that do not check out, or one party more than 30 rounds to the partners in an hour (Retry-After says when a slot frees) | stops |
+| `409 party_hosted_elsewhere` | our participant says the party exists but it is not local here | stops with a plain message (this key already has a party on another participant); the key is kept |
+
+A finalize that cannot be confirmed leaves `pendingOnboarding` in `wallet.json`; the next `create` or any command resumes it. `GET /v1/wallet/onboard/status?party=<party>` answers `{party, active}` and is what the resume asks first. A relay without that route is finalized directly.
+
+Do not roll the relay image back below this version while co-validation is on: an older relay lets the co-hosts' share of a bundle go unchecked (it forwards any caller's bundle) and answers a co-validated finalize without `covalidation: true`, which a 2.12 wallet refuses to treat as done.
+
+### Moving a party to another node (agent-wallet 2.13.0, operator kit 1.1.0)
+
+| Piece | Works with |
+| --- | --- |
+| `canton-agent-wallet rehost sign` (2.13.0 or later) | topology v30 (protocol versions 34-36) and v31 (protocol version 37); shapes `add`, `final`, `abort`; no relay or node needed |
+| operator kit 1.1.0 (npm `@ftptech/canton-party-replication`) | Canton 3.7 or later, admin API v30; Node 22 or 24; the topology version comes from the synchronizer id (`::37-N` is v31), `--topology-pv` overrides it |
+| `import` on the target | refused after the activation, whatever the node's version: isolate the target before the source loads |
+| `import-snapshot` | needs `enable-repair-commands` on the target |
+
+A cross-check test runs the kit's proposals through the wallet's signer. The kit was run on a localnet at protocol versions 36 and 37 (Canton 3.7.5, one source on 3.7.2). On MainNet, a co-host ran its read-only `psid` and `status` against its participant on 2026-12-03 and saw the co-validated hosting; a full move has not been run on MainNet.
+
 ## JSON Ledger API v2 surface
 
 | Endpoint | Used for |
@@ -93,7 +128,8 @@ The facilitator (`@ftptech/x402-canton-facilitator`) is not on npm. It ships as 
 | `/v2/events/events-by-contract-id` | relay reads of registry holdings beyond the first slice |
 | `/v2/commands/submit-and-wait-for-transaction` | markers, the faucet, the legacy merchant registry and provider preapproval |
 | `/v2/commands/completions` | a marker's outcome after a lost answer |
-| `/v2/parties/external/generate-topology`, `/v2/parties/external/allocate` | relay onboarding |
+| `/v2/parties/external/generate-topology`, `/v2/parties/external/allocate` | relay onboarding; `allocate` is also the one call to each co-validating partner's proxy |
+| `/v2/parties/{party}` | the relay's check that a co-validated party is active (`isLocal`) |
 | `/v2/users/{id}/rights` | relay onboarding grants |
 
 Run the ledger API checklist in [MAINTENANCE-PLAYBOOK.md](MAINTENANCE-PLAYBOOK.md) before any participant upgrade.

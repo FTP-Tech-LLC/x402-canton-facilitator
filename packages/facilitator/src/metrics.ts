@@ -175,6 +175,10 @@ export interface FacilitatorMetrics {
   /** Convenience: record one wallet-relay route failure (increments
    *  relay_error_total{route,kind}). */
   recordRelayError(route: string, kind: RelayErrorKind): void;
+  /** covalidation_total{outcome,host}: one per co-validated onboarding step
+   *  (ok, pending, unknown_bundle, disabled, host_error, node2_error,
+   *  activation_timeout, breaker_open). `host` is the co-host's name or "". */
+  recordCovalidation(outcome: string, host?: string): void;
   /** scan_cooldown_total{host}: a Scan host answered 429 and the shared Scan
    *  budget started holding best-effort reads to it back (scan-budget.ts).
    *  Counted when a cooldown STARTS, not each time a 429 extends it. */
@@ -260,6 +264,13 @@ export function createMetrics(opts?: {
     registers: [registry],
   });
 
+  const covalidationTotal = new Counter({
+    name: "x402_facilitator_covalidation_total",
+    help: "Co-validated onboarding outcomes (ok, pending, unknown_bundle, disabled, host_error, node2_error, activation_timeout, breaker_open), co-host name for host_error",
+    labelNames: ["outcome", "host"] as const,
+    registers: [registry],
+  });
+
   const scanCooldownTotal = new Counter({
     name: "x402_facilitator_scan_cooldown_total",
     help: "Times a Scan host answered 429 and best-effort Scan reads to it were held back for the cooldown, by host",
@@ -303,6 +314,9 @@ export function createMetrics(opts?: {
     },
     recordRelayError(route: string, kind: RelayErrorKind): void {
       relayErrorTotal.inc({ route, kind });
+    },
+    recordCovalidation(outcome: string, host = ""): void {
+      covalidationTotal.inc({ outcome, host });
     },
     recordScanCooldown(host: string): void {
       scanCooldownTotal.inc({ host });

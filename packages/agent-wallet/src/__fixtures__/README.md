@@ -124,3 +124,8 @@ Holding. `actAs` is the agent alone; the created holding names the agent, the
 registrar, the DA registry operator (`auth0_007c…d7c78e`) and, for eXAG, the
 registrar's own validator (same namespace).
 
+
+`single-host-prepare-sample.json`: a production `POST /v1/wallet/onboard/prepare` answer for a
+throwaway key (nothing was allocated), 2026-12-01. The relay's own participant alone hosts the party:
+threshold 1, permission CONFIRMATION, no onboarding flag, party_signing_keys with the key. The MainNet
+single-host check is written against it.
