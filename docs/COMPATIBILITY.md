@@ -113,7 +113,7 @@ Do not roll the relay image back below this version while co-validation is on: a
 | `import` on the target | refused after the activation, whatever the node's version: isolate the target before the source loads |
 | `import-snapshot` | needs `enable-repair-commands` on the target |
 
-A cross-check test runs the kit's proposals through the wallet's signer. The kit was run on a localnet at protocol versions 36 and 37 (Canton 3.7.5, one source on 3.7.2); no real MainNet node was used.
+A cross-check test runs the kit's proposals through the wallet's signer. The kit was run on a localnet at protocol versions 36 and 37 (Canton 3.7.5, one source on 3.7.2). On MainNet, a co-host ran its read-only `psid` and `status` against its participant on 2026-12-03 and saw the co-validated hosting; a full move has not been run on MainNet.
 
 ## JSON Ledger API v2 surface
 
