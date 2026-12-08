@@ -72,8 +72,14 @@ export function timingSafeEqualStr(a: string, b: string): boolean {
 /** X-Agent-Key is one of the relay's trusted `keys`. A key, not an IP: users of
  *  the hosted MCP can make it send any request from its IP, never with its key. */
 export function hasTrustedKey(req: FastifyRequest, keys: readonly string[] | undefined): boolean {
+  return trustedKeyIndex(req, keys) !== -1;
+}
+
+/** Which of the relay's trusted `keys` the request's X-Agent-Key is, or -1. */
+export function trustedKeyIndex(req: FastifyRequest, keys: readonly string[] | undefined): number {
   const presented = req.headers["x-agent-key"];
-  return typeof presented === "string" && (keys ?? []).some((k) => timingSafeEqualStr(presented, k));
+  if (typeof presented !== "string") return -1;
+  return (keys ?? []).findIndex((k) => timingSafeEqualStr(presented, k));
 }
 
 export interface ValidationServices {

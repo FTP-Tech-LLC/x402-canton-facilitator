@@ -1,9 +1,10 @@
 import { describe, it, expect, vi } from "vitest";
 import Fastify from "fastify";
-import type { LedgerTransaction } from "@ftptech/x402-canton-ledger";
+import { CantonError, type LedgerTransaction } from "@ftptech/x402-canton-ledger";
 import { registerWalletRoutes, type WalletRelayServices } from "./wallet.js";
 import {
   parseTradecraftUpdatesQuery,
+  prunedOffsetOf,
   summarizeTradecraftTransaction,
   tradecraftHelperTemplate,
   tradecraftReadIds,
@@ -297,6 +298,32 @@ describe("query parsing and filter", () => {
   });
 });
 
+/** MainNet node 2's answer on 2026-12-04 to a read from offset 0, after it pruned to 2337942. */
+const prunedRefusal = (earliest: string) =>
+  new CantonError(
+    "POST /v2/updates?limit=200 returned HTTP 400",
+    "HTTP_ERROR",
+    400,
+    JSON.stringify({
+      code: "PARTICIPANT_PRUNED_DATA_ACCESSED",
+      cause: `Transactions request for offset range [1, 4295369] precedes pruned offset ${earliest}`,
+      context: { participant: "'participant'", earliest_offset: earliest, category: "9" },
+      errorCategory: 9,
+      grpcCodeValue: 9,
+    })
+  );
+
+describe("prunedOffsetOf", () => {
+  it("reads the offset a participant pruned to from its refusal, and nothing from any other error", () => {
+    expect(prunedOffsetOf(prunedRefusal("2337942"))).toBe(2337942);
+    expect(prunedOffsetOf(new CantonError("x", "HTTP_ERROR", 400, '{"code":"INVALID_ARGUMENT"}'))).toBeUndefined();
+    expect(prunedOffsetOf(new CantonError("x", "HTTP_ERROR", 503, prunedRefusal("5").responseBody))).toBeUndefined();
+    expect(prunedOffsetOf(new CantonError("x", "HTTP_ERROR", 400, "not json"))).toBeUndefined();
+    expect(prunedOffsetOf(prunedRefusal("-3"))).toBeUndefined();
+    expect(prunedOffsetOf(new Error("boom"))).toBeUndefined();
+  });
+});
+
 describe("GET /v1/wallet/:party/tradecraft-updates", () => {
   function appWith(ids: string[] | undefined, page?: { transactions: LedgerTransaction[]; rows: number; lastOffset?: number }, over: Record<string, unknown> = {}) {
     const getUpdatesPage = vi.fn(async () => page ?? { transactions: [], rows: 0, lastOffset: undefined });
@@ -365,6 +392,36 @@ describe("GET /v1/wallet/:party/tradecraft-updates", () => {
     expect(call).toMatchObject({ beginExclusive: 5, endInclusive: 1000, limit: 200 });
     expect(JSON.stringify(call.filter)).toContain(P);
     expect(getEventsByContractId).not.toHaveBeenCalled();
+  });
+
+  it("reads from where the participant still keeps records, learning that from its refusal once", async () => {
+    const getUpdatesPage = vi.fn(async (q: { beginExclusive: number }) => {
+      if (q.beginExclusive < 400) throw prunedRefusal("400");
+      return { transactions: [tx(410, [created("o1", ORDER_T, order(P))])], rows: 1, lastOffset: 410 };
+    });
+    const { ready } = appWith([ORDER_ID, ALLOC_ID], undefined, { getUpdatesPage });
+    const a = await ready;
+    const r = await a.inject({ method: "GET", url: url("?after=0") });
+    expect(r.statusCode).toBe(200);
+    expect(r.json()).toMatchObject({ after: 0, prunedUpTo: 400, complete: true, next: 1000 });
+    expect(r.json().updates.map((u: { offset: number }) => u.offset)).toEqual([410]);
+    const begins = () => getUpdatesPage.mock.calls.map(([q]) => q.beginExclusive);
+    expect(begins()).toEqual([0, 400]);
+    // Learned: the next read from 0 starts there at once, and a cursor past it is not touched.
+    expect((await a.inject({ method: "GET", url: url("?after=0") })).statusCode).toBe(200);
+    const later = await a.inject({ method: "GET", url: url("?after=500") });
+    expect(later.json()).not.toHaveProperty("prunedUpTo");
+    expect(begins()).toEqual([0, 400, 400, 500]);
+  });
+
+  it("passes on any other refusal of the read", async () => {
+    const getUpdatesPage = vi.fn(async () => {
+      throw new CantonError("POST /v2/updates returned HTTP 400", "HTTP_ERROR", 400, '{"code":"INVALID_ARGUMENT"}');
+    });
+    const { ready } = appWith([ORDER_ID, ALLOC_ID], undefined, { getUpdatesPage });
+    const r = await (await ready).inject({ method: "GET", url: url("?after=0") });
+    expect(r.statusCode).toBeGreaterThanOrEqual(400);
+    expect(getUpdatesPage).toHaveBeenCalledTimes(1);
   });
 
   it("gives an archive the terms of its create earlier on the same page, and skips another trader's", async () => {

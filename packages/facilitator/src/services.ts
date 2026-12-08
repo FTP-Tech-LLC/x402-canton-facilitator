@@ -114,6 +114,8 @@ export interface Services {
   onboardDailyMaxPerIp: number;
   /** Refuse anonymous onboarding from GitHub Actions runners (config.walletOnboardBlockGithubActions). */
   onboardBlockGithubActions: boolean;
+  /** onboard/finalize refuses new wallets inside this window (config.walletOnboardPause). */
+  onboardPause?: { fromMs: number; untilMs: number } | undefined;
   /** Part of onboardDailyMax for callers with a trusted key (config.walletOnboardDailyMaxTrusted). */
   onboardDailyMaxTrusted: number;
   /** Per-caller ceiling on onboard/prepare and onboard/finalize per minute. */
@@ -134,6 +136,10 @@ export interface Services {
   submitRateMaxPerIp: number;
   /** Facilitator-wide relay submissions per minute (config.walletSubmitRateMaxGlobal). */
   submitRateMaxGlobal: number;
+  /** Callers without a trusted key, together (config.walletSubmitRateMaxAnonymous). */
+  submitRateMaxAnonymous: number | undefined;
+  /** One trusted key (config.walletSubmitRateMaxPerTrustedKey). */
+  submitRateMaxPerTrustedKey: number | undefined;
   /** pay/prepare admissions per minute without a trusted key
    *  (config.walletPayPrepareRateMaxPerKey/PerIp). */
   payPrepareRateMaxPerKey: number;
@@ -732,6 +738,7 @@ export function buildServices(config: FacilitatorConfig): Services {
     onboardDailyMaxAnonymous: config.walletOnboardDailyMaxAnonymous,
     onboardDailyMaxPerIp: config.walletOnboardDailyMaxPerIp,
     onboardBlockGithubActions: config.walletOnboardBlockGithubActions,
+    onboardPause: config.walletOnboardPause,
     onboardDailyMaxTrusted: config.walletOnboardDailyMaxTrusted,
     onboardRateMaxPerIp: config.walletOnboardRateMaxPerIp,
     trustedKeys: config.walletTrustedKeys,
@@ -745,6 +752,8 @@ export function buildServices(config: FacilitatorConfig): Services {
     abuseStrikeSpacingMs: config.abuseStrikeSpacingMs,
     submitRateMaxPerIp: config.walletSubmitRateMaxPerIp,
     submitRateMaxGlobal: config.walletSubmitRateMaxGlobal,
+    submitRateMaxAnonymous: config.walletSubmitRateMaxAnonymous,
+    submitRateMaxPerTrustedKey: config.walletSubmitRateMaxPerTrustedKey,
     payPrepareRateMaxPerKey: config.walletPayPrepareRateMaxPerKey,
     payPrepareRateMaxPerIp: config.walletPayPrepareRateMaxPerIp,
     isPaymentPathMerchant: (party: string, now: number) => paymentPathMerchants.isPriority(party, now),
