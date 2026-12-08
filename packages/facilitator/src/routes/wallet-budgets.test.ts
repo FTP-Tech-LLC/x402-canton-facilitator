@@ -261,6 +261,50 @@ describe("relay submissions: a facilitator-wide arm and a traffic breaker", () =
     await a.close();
   });
 
+  it("a pinned anonymous share: the ceiling rises for a partner's key, callers without one keep their minute", async () => {
+    // Ceiling 12, anonymous pinned at 3: one network gets 1, not a third of 9.
+    const client = mockClient();
+    const a = await build(
+      svc({ client: client as never, submitRateMaxGlobal: 12, submitRateMaxAnonymous: 3, trustedKeys: [TRUSTED_KEY] })
+    );
+    expect((await exec(a, P(1), "198.51.100.1")).statusCode).toBe(200);
+    expect((await exec(a, P(1), "198.51.100.1")).statusCode).toBe(429); // this network's share
+    expect((await exec(a, P(2), "198.51.100.2")).statusCode).toBe(200);
+    expect((await exec(a, P(3), "198.51.100.3")).statusCode).toBe(200);
+    expect((await exec(a, P(4), "198.51.100.4")).statusCode).toBe(429); // the anonymous 3 are used
+    // A partner sending every wallet from one server takes the rest of the ceiling.
+    for (let i = 0; i < 9; i++) expect((await exec(a, P(10 + i), "203.0.113.7", trusted)).statusCode).toBe(200);
+    expect((await exec(a, P(30), "203.0.113.7", trusted)).statusCode).toBe(429);
+    expect(client.interactiveSubmissionExecute).toHaveBeenCalledTimes(12);
+    await a.close();
+  });
+
+  it("each trusted key has its own minute inside the ceiling: one partner's burst leaves the others room", async () => {
+    const PARTNER = "partner-relay-key-for-tests-only-0000000";
+    const client = mockClient();
+    const a = await build(
+      svc({
+        client: client as never,
+        submitRateMaxGlobal: 10,
+        submitRateMaxPerTrustedKey: 4,
+        trustedKeys: [TRUSTED_KEY, PARTNER],
+      })
+    );
+    const partner = { "x-agent-key": PARTNER };
+    for (let i = 0; i < 4; i++) expect((await exec(a, P(i), "203.0.113.7", partner)).statusCode).toBe(200);
+    const fifth = await exec(a, P(9), "203.0.113.7", partner);
+    expect(fifth.statusCode).toBe(429);
+    expect(fifth.headers["retry-after"]).toBe("60");
+    expect(fifth.json()).toEqual({ error: "too many submissions for this key; nothing was submitted" });
+    // The hosted MCP's key still has its own four, from another address.
+    for (let i = 0; i < 4; i++) expect((await exec(a, P(20 + i), "203.0.113.8", trusted)).statusCode).toBe(200);
+    expect((await exec(a, P(30), "203.0.113.8", trusted)).statusCode).toBe(429);
+    // Callers without a key keep their share of the ceiling (3/4 of 10, one network 2).
+    expect((await exec(a, P(40), "198.51.100.1")).statusCode).toBe(200);
+    expect(client.interactiveSubmissionExecute).toHaveBeenCalledTimes(9);
+    await a.close();
+  });
+
   it("a submission the participant refused outright gives its slot back", async () => {
     // Junk that the participant rejects on sight (bad signature, malformed
     // bytes) burns no traffic, so it must not hold the minute shared with

@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { loadConfig, parseTrustProxy } from "./config.js";
+import { loadConfig, parseOnboardPause, parseTrustProxy } from "./config.js";
 
 /**
  * Config defaults matter for first-run UX — if a fresh dev sets
@@ -67,6 +67,8 @@ const OPTIONAL = [
   "CANTON_SECONDARY_GRANT_PARTY_RIGHTS",
   "CANTON_X402_SETTLE_ANSWERS",
   "CANTON_X402_SETTLE_DISPATCH_MARK",
+  "CANTON_X402_WALLET_SUBMIT_RATE_MAX_ANONYMOUS",
+  "CANTON_X402_WALLET_SUBMIT_RATE_MAX_PER_TRUSTED_KEY",
 ] as const;
 
 describe("loadConfig", () => {
@@ -95,6 +97,18 @@ describe("loadConfig", () => {
     process.env.CANTON_SCAN_URL = "http://localhost:3903";
     process.env.DATABASE_URL = "postgres://x:x@localhost/x";
   }
+
+  it("reads the anonymous submit share and the per-key minute strictly: a typo stops the start, not a wider cap", () => {
+    minimal();
+    expect(loadConfig()).toMatchObject({ walletSubmitRateMaxAnonymous: undefined, walletSubmitRateMaxPerTrustedKey: undefined });
+    process.env.CANTON_X402_WALLET_SUBMIT_RATE_MAX_ANONYMOUS = "15";
+    process.env.CANTON_X402_WALLET_SUBMIT_RATE_MAX_PER_TRUSTED_KEY = " ";
+    expect(loadConfig()).toMatchObject({ walletSubmitRateMaxAnonymous: 15, walletSubmitRateMaxPerTrustedKey: undefined });
+    for (const bad of ["0", "-1", "1.5", "15x"]) {
+      process.env.CANTON_X402_WALLET_SUBMIT_RATE_MAX_PER_TRUSTED_KEY = bad;
+      expect(() => loadConfig(), bad).toThrow(/CANTON_X402_WALLET_SUBMIT_RATE_MAX_PER_TRUSTED_KEY must be a positive integer/);
+    }
+  });
 
   it("refuses to start markers without an explicit member id (guessing it silently skipped every round)", () => {
     minimal();
@@ -1460,3 +1474,28 @@ describe("relay and Scan budgets: defaults, blank lines, explicit 0", () => {
     expect(c.walletPayPrepareRateMaxPerIp).toBe(120);
   });
 });
+
+describe("onboarding pause window (CANTON_X402_WALLET_ONBOARD_PAUSED_FROM / _UNTIL)", () => {
+  it("is off when neither is set, and reads both times with any zone", () => {
+    expect(parseOnboardPause(undefined, undefined)).toBeUndefined();
+    expect(parseOnboardPause("", "  ")).toBeUndefined();
+    expect(parseOnboardPause("2026-12-11T14:00:00Z", "2026-12-12T15:00:00Z")).toEqual({
+      fromMs: Date.parse("2026-12-11T14:00:00Z"),
+      untilMs: Date.parse("2026-12-12T15:00:00Z"),
+    });
+    expect(parseOnboardPause("2026-12-11T09:00:00-05:00", "2026-12-12T10:00-05:00")).toEqual({
+      fromMs: Date.parse("2026-12-11T14:00:00Z"),
+      untilMs: Date.parse("2026-12-12T15:00:00Z"),
+    });
+  });
+
+  it("refuses to start on half a window, a time without a zone, a malformed time or UNTIL not after FROM", () => {
+    expect(() => parseOnboardPause("2026-12-11T14:00:00Z", undefined)).toThrow(/set together/);
+    expect(() => parseOnboardPause(undefined, "2026-12-12T15:00:00Z")).toThrow(/set together/);
+    expect(() => parseOnboardPause("2026-12-11T14:00:00", "2026-12-12T15:00:00Z")).toThrow(/FROM is not an ISO 8601 time with a zone/);
+    expect(() => parseOnboardPause("2026-12-11 14:00Z", "2026-12-12T15:00:00Z")).toThrow(/FROM is not an ISO 8601/);
+    expect(() => parseOnboardPause("2026-12-11T14:00:00Z", "2026-13-40T15:00:00Z")).toThrow(/UNTIL is not an ISO 8601/);
+    expect(() => parseOnboardPause("2026-12-12T15:00:00Z", "2026-12-12T15:00:00Z")).toThrow(/not after/);
+  });
+});
+

@@ -248,6 +248,15 @@ export interface FacilitatorConfig {
    * record (routes/wallet.ts), so this quota is the bound that is proven.
    */
   walletSubmitRateMaxGlobal: number;
+  /** What callers without a trusted key may take of walletSubmitRateMaxGlobal, all together;
+   *  one network gets a third of it. Unset: three quarters of the global. Set it when the global
+   *  is raised for a partner's key, so the anonymous minute does not grow with it.
+   *  CANTON_X402_WALLET_SUBMIT_RATE_MAX_ANONYMOUS. */
+  walletSubmitRateMaxAnonymous?: number | undefined;
+  /** Relay submissions per minute for ONE trusted key (a partner's, the hosted MCP's), inside
+   *  the global. Unset: only the global bounds a key. With it, one key's burst cannot take the
+   *  minute of the others. CANTON_X402_WALLET_SUBMIT_RATE_MAX_PER_TRUSTED_KEY. */
+  walletSubmitRateMaxPerTrustedKey?: number | undefined;
   /** pay/prepare admissions per minute for a caller without a trusted key, per
    *  (party, caller IP) and per caller IP, charged before the participant read
    *  and the Scan resolve. Without them a successful prepare was unlimited, and
@@ -302,6 +311,11 @@ export interface FacilitatorConfig {
    *  (api.github.com/meta, reloaded daily). A trusted key still passes.
    *  CANTON_X402_WALLET_ONBOARD_BLOCK_GITHUB_ACTIONS=true. Default off. */
   walletOnboardBlockGithubActions: boolean;
+  /** A window in which onboard/finalize refuses new wallets (503 onboarding_paused), for a network topology
+   *  freeze: the day before a logical synchronizer upgrade no party can be allocated. ISO 8601 times with a
+   *  zone; outside the window nothing changes, so it ends by itself. onboard/prepare stays open (`import`
+   *  needs it). CANTON_X402_WALLET_ONBOARD_PAUSED_FROM and CANTON_X402_WALLET_ONBOARD_PAUSED_UNTIL. */
+  walletOnboardPause?: { fromMs: number; untilMs: number } | undefined;
   /** Part of walletOnboardDailyMax for callers with a trusted key, so accounts
    *  gathered on the hosted MCP cannot take the whole day either. Default:
    *  three quarters of walletOnboardDailyMax. `0` disables. */
@@ -852,6 +866,15 @@ function numericEnv(raw: string | undefined, fallback: number): number {
   return Number.isFinite(n) && n >= 0 ? n : fallback;
 }
 
+/** A positive integer from the environment, or undefined when unset or empty. Anything else
+ *  stops the start: for a cap, falling back to a default could open it wider than meant. */
+function optionalPositiveIntEnv(name: string, raw: string | undefined): number | undefined {
+  if (raw === undefined || raw.trim() === "") return undefined;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 1) throw new Error(`${name} must be a positive integer (got "${raw}")`);
+  return n;
+}
+
 /** A positive integer from the environment; empty means the default. Zero is
  *  refused rather than read as "off": for the read-proof lookup budgets 0 would
  *  make every proof unverifiable, and a breaker of 0 parties or 0 ms is
@@ -985,6 +1008,26 @@ function parseCovalidation(coHostUid: string | undefined, network: string): Cova
     ownUid,
     oidc: oidcEnv as CovalidationConfig["oidc"],
   };
+}
+
+/** The onboarding pause window from its two env values: both or neither, ISO 8601 with a zone, UNTIL after FROM. */
+export function parseOnboardPause(from: string | undefined, until: string | undefined): { fromMs: number; untilMs: number } | undefined {
+  const f = from?.trim() ?? "";
+  const u = until?.trim() ?? "";
+  if (f === "" && u === "") return undefined;
+  if (f === "" || u === "") {
+    throw new Error("CANTON_X402_WALLET_ONBOARD_PAUSED_FROM and CANTON_X402_WALLET_ONBOARD_PAUSED_UNTIL are set together");
+  }
+  const iso = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/;
+  for (const [name, value] of [["FROM", f], ["UNTIL", u]] as const) {
+    if (!iso.test(value) || Number.isNaN(Date.parse(value))) {
+      throw new Error(`CANTON_X402_WALLET_ONBOARD_PAUSED_${name} is not an ISO 8601 time with a zone: ${value}`);
+    }
+  }
+  const fromMs = Date.parse(f);
+  const untilMs = Date.parse(u);
+  if (untilMs <= fromMs) throw new Error("CANTON_X402_WALLET_ONBOARD_PAUSED_UNTIL is not after CANTON_X402_WALLET_ONBOARD_PAUSED_FROM");
+  return { fromMs, untilMs };
 }
 
 export function loadConfig(): FacilitatorConfig {
@@ -1428,6 +1471,10 @@ export function loadConfig(): FacilitatorConfig {
     ),
     walletOnboardBlockGithubActions:
       process.env.CANTON_X402_WALLET_ONBOARD_BLOCK_GITHUB_ACTIONS === "true",
+    walletOnboardPause: parseOnboardPause(
+      process.env.CANTON_X402_WALLET_ONBOARD_PAUSED_FROM,
+      process.env.CANTON_X402_WALLET_ONBOARD_PAUSED_UNTIL
+    ),
     walletOnboardDailyMaxTrusted: numericEnv(
       process.env.CANTON_X402_WALLET_ONBOARD_DAILY_MAX_TRUSTED,
       Math.floor(numericEnv(process.env.CANTON_X402_WALLET_ONBOARD_DAILY_MAX, 200) * 0.75)
@@ -1475,6 +1522,14 @@ export function loadConfig(): FacilitatorConfig {
     walletSubmitRateMaxGlobal: numericEnv(
       process.env.CANTON_X402_WALLET_SUBMIT_RATE_MAX_GLOBAL,
       20
+    ),
+    walletSubmitRateMaxAnonymous: optionalPositiveIntEnv(
+      "CANTON_X402_WALLET_SUBMIT_RATE_MAX_ANONYMOUS",
+      process.env.CANTON_X402_WALLET_SUBMIT_RATE_MAX_ANONYMOUS
+    ),
+    walletSubmitRateMaxPerTrustedKey: optionalPositiveIntEnv(
+      "CANTON_X402_WALLET_SUBMIT_RATE_MAX_PER_TRUSTED_KEY",
+      process.env.CANTON_X402_WALLET_SUBMIT_RATE_MAX_PER_TRUSTED_KEY
     ),
     walletPayPrepareRateMaxPerKey: numericEnv(process.env.CANTON_X402_WALLET_PAY_PREPARE_RATE_MAX, 60),
     walletPayPrepareRateMaxPerIp: numericEnv(process.env.CANTON_X402_WALLET_PAY_PREPARE_RATE_MAX_PER_IP, 120),

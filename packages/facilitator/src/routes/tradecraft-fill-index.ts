@@ -151,6 +151,20 @@ export class TcFillIndex {
     if (upTo > this.builtTo) this.builtTo = upTo;
   }
 
+  /** The participant keeps no records at or below `offset`: it pruned them. An index behind that
+   *  starts again there, empty, as for a party whose history here starts later. What it held could
+   *  not be extended without a gap, and ties at or below the offset cannot be told. */
+  startAt(offset: number): void {
+    if (offset <= this.builtTo) return;
+    this.allocations.clear();
+    this.orders.clear();
+    this.open.clear();
+    this.openCount = 0;
+    this.ties.clear();
+    this.builtTo = offset;
+    this.forgotTo = offset;
+  }
+
   /** The order the trade settled at this offset settles, when the index tied it. */
   orderCidOf(offset: number, trade: string | undefined): string | undefined {
     return trade === undefined ? undefined : this.ties.get(tieKey(offset, trade));
@@ -318,12 +332,13 @@ export class TcFillIndexes {
 
 /** What `tagFromFillIndex` reads with, and where it reports. */
 export interface FillIndexIo {
-  /** The party's records in (beginExclusive, endInclusive], at most `limit` rows. */
+  /** The party's records in (beginExclusive, endInclusive], at most `limit` rows. `from` is where
+   *  the read really began when the participant pruned past `beginExclusive`. */
   read: (
     beginExclusive: number,
     endInclusive: number,
     limit: number
-  ) => Promise<{ transactions: readonly LedgerTransaction[]; rows: number; lastOffset?: number | undefined }>;
+  ) => Promise<{ transactions: readonly LedgerTransaction[]; rows: number; lastOffset?: number | undefined; from?: number | undefined }>;
   /** The participant's ledger end, read now. */
   ledgerEnd: () => Promise<number>;
   /** One more read on the caller's budget; false = refused. */
@@ -361,10 +376,10 @@ export async function tagFromFillIndex(
     try {
       for (let reads = 0; idx.builtTo < page.after && reads < TC_INDEX_CATCHUP_READS; reads++) {
         if (Date.now() < idx.retryAt || Date.now() - started > TC_INDEX_DEADLINE_MS || !io.allowRead()) break;
-        const from = idx.builtTo;
-        const back = await io.read(from, page.after, TC_UPDATES_MAX_LIMIT);
+        const back = await io.read(idx.builtTo, page.after, TC_UPDATES_MAX_LIMIT);
+        if (back.from !== undefined) idx.startAt(back.from);
         const upTo = back.rows < TC_UPDATES_MAX_LIMIT ? page.after : back.lastOffset;
-        if (upTo === undefined || upTo <= from) break;
+        if (upTo === undefined || upTo <= idx.builtTo) break;
         idx.apply(await summarizeTradecraftPage(key.party, back.transactions), upTo);
         if (idx.broken !== undefined) break;
       }

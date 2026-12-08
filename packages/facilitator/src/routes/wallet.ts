@@ -20,6 +20,7 @@ import type {
   DisclosedContract,
   InteractivePrepareBody,
   InteractiveExecuteBody,
+  LedgerTransaction,
 } from "@ftptech/x402-canton-ledger";
 import {
   MAX_TRANSFER_INPUTS_AMULET,
@@ -37,10 +38,11 @@ import {
   provesNothingCommitted,
   type CircuitBreakerConfig,
 } from "../rate-limit.js";
-import { clientIp, hasTrustedKey, ipBucket, timingSafeEqualStr } from "./common.js";
+import { clientIp, hasTrustedKey, ipBucket, timingSafeEqualStr, trustedKeyIndex } from "./common.js";
 import { createGithubActionsBlock, type IpRangeBlock } from "../github-actions-block.js";
 import {
   parseTradecraftUpdatesQuery,
+  prunedOffsetOf,
   summarizeTradecraftPage,
   tradecraftReadIds,
   tradecraftUpdatesFilter,
@@ -138,6 +140,12 @@ export interface WalletRelayServices {
    *  Global Synchronizer traffic on caller bytes. Callers without a trusted
    *  key may use three quarters of it. `<= 0` or absent disables. */
   submitRateMaxGlobal?: number;
+  /** What callers without a trusted key may take of the global together, instead of three
+   *  quarters of it (config.walletSubmitRateMaxAnonymous). Absent: three quarters. */
+  submitRateMaxAnonymous?: number | undefined;
+  /** Submissions per minute for one trusted key inside the global
+   *  (config.walletSubmitRateMaxPerTrustedKey). Absent: only the global. */
+  submitRateMaxPerTrustedKey?: number | undefined;
   /** Traffic breaker for the same two routes, the /settle pattern. Absent (or
    *  threshold `<= 0`) means no breaker. */
   submitBreaker?: CircuitBreakerConfig;
@@ -168,6 +176,8 @@ export interface WalletRelayServices {
   /** The range block itself, injected by tests; otherwise built from
    *  `onboardBlockGithubActions`. */
   onboardIpBlock?: IpRangeBlock;
+  /** onboard/finalize answers 503 onboarding_paused inside this window, a network topology freeze (config.walletOnboardPause). */
+  onboardPause?: { fromMs: number; untilMs: number } | undefined;
   /** Per-caller cap on onboard/prepare and onboard/finalize per minute, each.
    *  Absent: `submitRateMaxPerKey`, as before. `<= 0` disables. */
   onboardRateMaxPerIp?: number;
@@ -606,6 +616,22 @@ export async function registerWalletRoutes(
       error:
         "new wallets cannot be created from this network: it is in the cloud ranges GitHub Actions uses. " +
         "Create the wallet from another network, use the hosted MCP at https://pay.ftptech.xyz/mcp, or ask FTP for an API key",
+    });
+    return true;
+  };
+
+  // A network topology freeze (CANTON_X402_WALLET_ONBOARD_PAUSED_FROM/_UNTIL): no party can be allocated, so
+  // finalize says so plainly instead of failing at the participant. Checked before any limit is charged.
+  // prepare stays open: it allocates nothing, and `import` needs it. Outside the window nothing changes.
+  const refusePaused = (reply: FastifyReply): boolean => {
+    const pause = svc.onboardPause;
+    const now = Date.now();
+    if (!pause || now < pause.fromMs || now >= pause.untilMs) return false;
+    const until = new Date(pause.untilMs).toISOString().replace(".000Z", "Z");
+    reply.header("retry-after", String(Math.ceil((pause.untilMs - now) / 1000)));
+    reply.code(503).send({
+      error: "onboarding_paused",
+      message: `new wallets are paused until ${until} for a Canton network upgrade; retry after that time`,
     });
     return true;
   };
@@ -1609,6 +1635,7 @@ export async function registerWalletRoutes(
     // faucet/claim, preapproval/self/commit) already carries a
     // limiter; these three did not, so the cheapest way to make us pay was the
     // one door with no lock on it.
+    if (refusePaused(reply)) return;
     if (refuseRunner(req, reply)) return;
     const { onboardingTransactions, multiHashSignatures, covalidation: covalidationAsked } =
       req.body ?? ({} as never);
@@ -2797,6 +2824,38 @@ export async function registerWalletRoutes(
 
   /** Each party's settlements tied to its fills, over its whole history. */
   const fillIndexes = new TcFillIndexes();
+  /** How far each participant pruned its history, learned from its refusal of an earlier read.
+   *  Reads start after it: the participant keeps nothing at or below it. Only moves up. */
+  const prunedTo = new Map<string, number>();
+  type UpdatesRead = (args: {
+    filter: ReturnType<typeof tradecraftUpdatesFilter>;
+    beginExclusive: number;
+    endInclusive: number;
+    limit: number;
+  }) => Promise<{ transactions: LedgerTransaction[]; rows: number; lastOffset?: number | undefined }>;
+  /** One page of (beginExclusive, endInclusive], from where the participant still has records.
+   *  `from` is where the read began. A participant that pruned further than known says how far in
+   *  its refusal, and the read starts again from there, once. */
+  const readKept = async (
+    participant: string,
+    read: UpdatesRead,
+    args: Parameters<UpdatesRead>[0],
+    log: (prunedUpTo: number) => void
+  ): Promise<Awaited<ReturnType<UpdatesRead>> & { from: number }> => {
+    let from = Math.max(args.beginExclusive, prunedTo.get(participant) ?? 0);
+    for (let attempt = 0; ; attempt++) {
+      if (from >= args.endInclusive) return { transactions: [], rows: 0, from };
+      try {
+        return { ...(await read({ ...args, beginExclusive: from })), from };
+      } catch (err) {
+        const pruned = prunedOffsetOf(err);
+        if (attempt > 0 || pruned === undefined || pruned <= from) throw err;
+        prunedTo.set(participant, Math.max(prunedTo.get(participant) ?? 0, pruned));
+        log(pruned);
+        from = pruned;
+      }
+    }
+  };
 
   // ── A party's Tradecraft queued-mode history ──
   //    Fills, cancellations and settlements, so a trader can tell a filled
@@ -2875,11 +2934,13 @@ export async function registerWalletRoutes(
         });
       }
       const filter = tradecraftUpdatesFilter(party, ids);
-      const page = await readUpdates({ filter, beginExclusive: q.after, endInclusive: end, limit: q.limit });
+      const prunedLog = (prunedUpTo: number) =>
+        req.log.info({ participant, prunedUpTo }, "wallet relay tradecraft-updates: the participant pruned its history; reads start after it");
+      const page = await readKept(participant, readUpdates, { filter, beginExclusive: q.after, endInclusive: end, limit: q.limit }, prunedLog);
       const complete = page.rows < q.limit;
       // Resume from here. A full page may stop mid-range; an exhausted range
       // resumes at the ledger end it was read against.
-      const next = complete ? end : (page.lastOffset ?? q.after);
+      const next = complete ? end : (page.lastOffset ?? page.from);
       const updates = await summarizeTradecraftPage(party, page.transactions);
       // On request, tie settlements to the fills they settle. That needs the
       // party's records before the page too. Its fill index holds them once it
@@ -2890,8 +2951,9 @@ export async function registerWalletRoutes(
       let orderCidsComplete: boolean | undefined;
       if (q.orderCids) {
         try {
-          orderCidsComplete = await tagFromFillIndex(fillIndexes, { participant, party }, { after: q.after, next, end, updates }, {
-            read: (beginExclusive, endInclusive, limit) => readUpdates({ filter, beginExclusive, endInclusive, limit }),
+          orderCidsComplete = await tagFromFillIndex(fillIndexes, { participant, party }, { after: page.from, next, end, updates }, {
+            read: (beginExclusive, endInclusive, limit) =>
+              readKept(participant, readUpdates, { filter, beginExclusive, endInclusive, limit }, prunedLog),
             ledgerEnd: async () => (await client.getLedgerEnd()).offset,
             allowRead: () => readBudget(req),
             warn: (detail, message) => req.log.warn({ party, ...detail }, `wallet relay tradecraft-updates: ${message}`),
@@ -2918,6 +2980,8 @@ export async function registerWalletRoutes(
         next,
         ledgerEnd: end,
         complete,
+        // The participant keeps nothing at or below this offset: the page starts after it.
+        ...(page.from > q.after ? { prunedUpTo: page.from } : {}),
         ...(orderCidsComplete !== undefined ? { orderCidsComplete } : {}),
         updates,
       });
@@ -3614,11 +3678,17 @@ export async function registerWalletRoutes(
   });
   /** What callers without a trusted key may take of the global arm. Three
    *  quarters, so anonymous callers holding the whole share still leave the
-   *  hosted MCP a quarter of the minute (the onboarding split, same reason). */
+   *  hosted MCP a quarter of the minute (the onboarding split, same reason).
+   *  An explicit share (submitRateMaxAnonymous) instead lets the global grow for
+   *  a partner's key without growing what anyone without a key may spend. */
   const submitAnonShare = (() => {
     const g = svc.submitRateMaxGlobal ?? 0;
-    return g > 0 ? Math.max(1, Math.floor(g * 0.75)) : 0;
+    if (g <= 0) return 0;
+    const explicit = svc.submitRateMaxAnonymous;
+    return explicit !== undefined && explicit >= 1 ? Math.min(g, explicit) : Math.max(1, Math.floor(g * 0.75));
   })();
+  /** One trusted key's minute inside the global; 0 = only the global bounds it. */
+  const submitTrustedKeyShare = Math.max(0, svc.submitRateMaxPerTrustedKey ?? 0);
   /** What one network (an IPv4 address, an IPv6 /64) without a trusted key may
    *  take of that share: a third. Below it on purpose: the per-key (60) and
    *  per-IP (240) caps are both above the share, so one caller with one party
@@ -3712,14 +3782,31 @@ export async function registerWalletRoutes(
       return false;
     }
     const netKey = `submit-global:net:${ipBucket(clientIp(req))}`;
-    const keys = isTrusted(req)
-      ? []
-      : [
-          { key: "submit-global:anonymous", max: submitAnonShare },
-          { key: netKey, max: submitNetShare },
-        ];
+    const trustedIdx = trustedKeyIndex(req, svc.trustedKeys);
+    // Bucket by position: the key itself never becomes a map key or a log field.
+    const trustedKey = `submit-global:trusted:${trustedIdx}`;
+    const keys =
+      trustedIdx !== -1
+        ? [{ key: trustedKey, max: submitTrustedKeyShare }]
+        : [
+            { key: "submit-global:anonymous", max: submitAnonShare },
+            { key: netKey, max: submitNetShare },
+          ];
     if (!submitLimiter.allowKeys(keys, now)) {
-      if (!isTrusted(req) && !submitLimiter.peek(netKey, now, submitNetShare)) {
+      if (trustedIdx !== -1 && !submitLimiter.peek(trustedKey, now, submitTrustedKeyShare)) {
+        // This key's own share: a partner's burst, not an attack. No strike.
+        req.log.warn(
+          { where, trustedKey: trustedIdx, share: submitTrustedKeyShare },
+          "wallet relay: this key's share of the submission minute is used up — nothing submitted"
+        );
+        svc.metrics?.recordRateLimited("relay_submit");
+        reply
+          .code(429)
+          .header("Retry-After", "60")
+          .send({ error: "too many submissions for this key; nothing was submitted" });
+        return false;
+      }
+      if (trustedIdx === -1 && !submitLimiter.peek(netKey, now, submitNetShare)) {
         // This network's share. No strike (see submitNetShare): refused, not
         // punished, like the daily onboarding shares.
         req.log.warn(

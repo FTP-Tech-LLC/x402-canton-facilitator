@@ -174,6 +174,50 @@ describe("wallet relay routes", () => {
     });
   });
 
+  describe("onboarding pause window (a network topology freeze)", () => {
+    const fin = { onboardingTransactions: ["tx1"], multiHashSignatures: [{ format: "F", signature: "S", signingAlgorithmSpec: "A", signedBy: "fp1" }] };
+    const pause = { fromMs: Date.parse("2026-12-11T14:00:00Z"), untilMs: Date.parse("2026-12-12T15:00:00Z") };
+    afterEach(() => vi.useRealTimers());
+
+    it("inside the window finalize answers 503 onboarding_paused with Retry-After, allocates nothing, charges no limit and ends by itself", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(new Date("2026-12-12T14:30:00Z"));
+      const s = svc({ onboardPause: pause, onboardDailyMax: 1, onboardDailyMaxAnonymous: 1 });
+      const a = await build(s);
+      for (let i = 0; i < 3; i++) {
+        const f = await a.inject({ method: "POST", url: "/v1/wallet/onboard/finalize", payload: fin });
+        expect(f.statusCode).toBe(503);
+        expect(f.json()).toEqual({
+          error: "onboarding_paused",
+          message: "new wallets are paused until 2026-12-12T15:00:00Z for a Canton network upgrade; retry after that time",
+        });
+        expect(f.headers["retry-after"]).toBe("1800");
+        // the wallet prints the first 200 characters of a relay error: the whole answer fits
+        expect(f.body.length).toBeLessThan(200);
+      }
+      expect(s.client.allocateExternalParty).not.toHaveBeenCalled();
+      // prepare stays open: it allocates nothing, and a wallet restore needs it
+      expect((await a.inject({ method: "POST", url: "/v1/wallet/onboard/prepare", payload: pk })).statusCode).toBe(200);
+      // at UNTIL the window is over, and the refused attempts spent none of the day's share
+      vi.setSystemTime(new Date("2026-12-12T15:00:00Z"));
+      expect((await a.inject({ method: "POST", url: "/v1/wallet/onboard/finalize", payload: fin })).statusCode).toBe(200);
+      expect(s.client.allocateExternalParty).toHaveBeenCalledTimes(1);
+      await a.close();
+    });
+
+    it("before the window, and without one, finalize works as before", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(new Date("2026-12-11T13:59:59Z"));
+      const before = await build(svc({ onboardPause: pause }));
+      expect((await before.inject({ method: "POST", url: "/v1/wallet/onboard/finalize", payload: fin })).statusCode).toBe(200);
+      await before.close();
+      vi.setSystemTime(new Date("2026-12-12T14:30:00Z"));
+      const none = await build(svc());
+      expect((await none.inject({ method: "POST", url: "/v1/wallet/onboard/finalize", payload: fin })).statusCode).toBe(200);
+      await none.close();
+    });
+  });
+
   it("onboard/finalize → {party} + grants the relay user CanActAs", async () => {
     const s = svc();
     const a = await build(s);

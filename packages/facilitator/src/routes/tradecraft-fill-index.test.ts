@@ -141,6 +141,18 @@ describe("TcFillIndex", () => {
     expect(tiesOf(idx, [20, "TOld"], [30, "TNew"])).toEqual(["oNew", undefined]);
   });
 
+  it("starts again, empty, after the offset the participant pruned to: what it held cannot cross the gap", () => {
+    const idx = built([alloc(1, "a1"), created(2, "o1"), filled(3, "o1", A)], 10);
+    expect(idx.entries).toBeGreaterThan(0);
+    idx.startAt(5); // at or behind what it built: nothing changes
+    expect(idx.builtTo).toBe(10);
+    idx.startAt(50);
+    expect({ builtTo: idx.builtTo, forgotTo: idx.forgotTo, entries: idx.entries }).toEqual({ builtTo: 50, forgotTo: 50, entries: 0 });
+    // A settlement of an allocation from before the gap stops it, as for a history that starts late.
+    idx.apply([alloc(60, "a2", "a1")], 60);
+    expect(idx.broken).toContain("an allocation from before the party's history on this participant");
+  });
+
   it("stops at a settlement of an allocation it never saw created: the party's history here starts later", () => {
     const whole = built([alloc(1, "a1"), alloc(5, "a2", "a1"), at(7, alloc(7, "b1"), alloc(7, "b2", "b1")), alloc(9, "a3", "a2")]);
     expect(whole.broken).toBeUndefined();
@@ -291,6 +303,22 @@ describe("tagFromFillIndex", () => {
     expect(read).toHaveBeenCalledTimes(1);
     release();
     expect(await first).toBe(true);
+  });
+
+  it("builds from where the participant still keeps records, and ties what it saw after that", async () => {
+    const indexes = new TcFillIndexes();
+    // The participant pruned to 100: the read asked from 0 begins there.
+    const read = vi.fn(async (_begin: number, _end: number, _limit: number) => ({ transactions: [], rows: 0, from: 100 }));
+    const page = { after: 100, next: 1_000, end: 1_000, updates: [created(110, "o1"), filled(115, "o1", A), settled(120, "T1", A)] };
+    expect(await tagFromFillIndex(indexes, key, page, io(read))).toBe(true);
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(read.mock.calls[0]?.[0]).toBe(0);
+    expect(legsOf(page.updates[2]!)).toEqual(["o1", "o1"]);
+    const idx = indexes.get(key.participant, key.party)!;
+    expect({ builtTo: idx.builtTo, forgotTo: idx.forgotTo, broken: idx.broken }).toEqual({ builtTo: 1_000, forgotTo: 100, broken: undefined });
+    // A page from before it cannot be told.
+    const older = { after: 50, next: 1_000, end: 1_000, updates: [settled(120, "T1", A)] };
+    expect(await tagFromFillIndex(indexes, key, older, io(read))).toBe(false);
   });
 
   it("answers false for a page older than the ties it kept", async () => {
