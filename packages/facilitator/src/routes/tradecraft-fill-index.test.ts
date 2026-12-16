@@ -153,6 +153,57 @@ describe("TcFillIndex", () => {
     expect(idx.broken).toContain("an allocation from before the party's history on this participant");
   });
 
+  describe("seeded at a participant's pruned offset", () => {
+    const DAY = 24 * 60 * 60 * 1000;
+    const T0 = Date.UTC(2026, 10, 10);
+    const at = (u: TcUpdate, ms: number): TcUpdate => ({ ...u, recordTime: new Date(ms).toISOString() });
+    /** A settlement that also replaces the party's CC allocation `previous`. */
+    const settledFrom = (offset: number, trade: string, got: string, previous: string): TcUpdate => {
+      const u = settled(offset, trade, got);
+      return { ...u, allocations: [{ ...u.allocations[0]!, previousAllocationCid: previous }, u.allocations[1]!] };
+    };
+    const seeded = () => {
+      const idx = new TcFillIndex();
+      expect(idx.startAt(100)).toBe(true);
+      idx.seed([alloc(100, "a0"), created(100, "o1")]);
+      return idx;
+    };
+
+    it("goes on past a settlement of the allocation it held there, which stopped it before", () => {
+      const unseeded = new TcFillIndex();
+      unseeded.startAt(100);
+      unseeded.apply([at(settledFrom(110, "T0", A, "a0"), T0)], 120);
+      expect(unseeded.broken).toContain("an allocation from before the party's history on this participant");
+
+      const idx = seeded();
+      idx.apply([at(filled(110, "o1", A), T0), at(settledFrom(120, "T1", A, "a0"), T0 + DAY)], 130);
+      expect(idx.broken).toBeUndefined();
+    });
+
+    it("ties nothing for 7 days of record time after the first record it reads, then ties again", () => {
+      const idx = seeded();
+      idx.apply([at(filled(110, "o1", A), T0), at(settledFrom(120, "T1", A, "a0"), T0 + DAY)], 130);
+      expect(tiesOf(idx, [120, "T1"])).toEqual([undefined]); // a fill from before the offset may be the one it settled
+      expect(idx.holdsBackTies([at(settled(120, "T1", A), T0 + DAY)])).toBe(true);
+      idx.apply([at(created(140, "o2"), T0 + 7 * DAY), at(filled(150, "o2", B), T0 + 7 * DAY), at(settled(160, "T2", B), T0 + 8 * DAY)], 170);
+      expect(tiesOf(idx, [160, "T2"])).toEqual(["o2"]);
+      expect(idx.holdsBackTies([at(settled(160, "T2", B), T0 + 8 * DAY)])).toBe(false);
+    });
+
+    it("ties nothing while no record time has been read, nor for a settlement without one", () => {
+      const idx = seeded();
+      idx.apply([filled(110, "o1", A), settled(120, "T1", A)], 130);
+      expect(tiesOf(idx, [120, "T1"])).toEqual([undefined]);
+      expect(idx.holdsBackTies([settled(120, "T1", A)])).toBe(true);
+    });
+
+    it("an index that starts at offset 0 has no quarantine", () => {
+      const idx = built([created(1, "o1"), filled(10, "o1", A), settled(20, "T1", A)]);
+      expect(tiesOf(idx, [20, "T1"])).toEqual(["o1"]);
+      expect(idx.holdsBackTies([settled(20, "T1", A)])).toBe(false);
+    });
+  });
+
   it("stops at a settlement of an allocation it never saw created: the party's history here starts later", () => {
     const whole = built([alloc(1, "a1"), alloc(5, "a2", "a1"), at(7, alloc(7, "b1"), alloc(7, "b2", "b1")), alloc(9, "a3", "a2")]);
     expect(whole.broken).toBeUndefined();
@@ -319,6 +370,36 @@ describe("tagFromFillIndex", () => {
     // A page from before it cannot be told.
     const older = { after: 50, next: 1_000, end: 1_000, updates: [settled(120, "T1", A)] };
     expect(await tagFromFillIndex(indexes, key, older, io(read))).toBe(false);
+  });
+
+  it("seeds an index that starts at a pruned offset once, from what the party held there", async () => {
+    const indexes = new TcFillIndexes();
+    const read = vi.fn(async (_b: number, _e: number, _l: number) => ({ transactions: [], rows: 0, from: 100 }));
+    const heldAt = vi.fn(async (_offset: number) => [alloc(100, "a0"), created(100, "o1")]);
+    const old = Date.UTC(2026, 9, 1);
+    const page = {
+      after: 100,
+      next: 1_000,
+      end: 1_000,
+      updates: [
+        { ...filled(110, "o1", A), recordTime: new Date(old).toISOString() },
+        { ...settled(120, "T1", A), recordTime: new Date(old + 60_000).toISOString() },
+      ],
+    };
+    // Inside the quarantine: no stop, no order id, and the page says it is incomplete.
+    expect(await tagFromFillIndex(indexes, key, page, { ...io(read), heldAt })).toBe(false);
+    expect(heldAt).toHaveBeenCalledTimes(1);
+    expect(heldAt.mock.calls[0]?.[0]).toBe(100);
+    expect(indexes.get(key.participant, key.party)?.broken).toBeUndefined();
+    // A failed or partial read of what it held leaves the index as before (it stops at the first such settlement).
+    const other = new TcFillIndexes();
+    const failing = vi.fn(async () => { throw new Error("413"); });
+    const warn = vi.fn();
+    const again = { ...page, updates: page.updates.map((u) => structuredClone(u)) };
+    expect(await tagFromFillIndex(other, key, again, { ...io(read), heldAt: failing, warn })).toBe(false);
+    expect(warn.mock.calls.some(([, m]) => String(m).includes("could not read what the party held"))).toBe(true);
+    // Unseeded, it stops at the first record it cannot place: here the fill of an order created before.
+    expect(other.get(key.participant, key.party)?.broken).toContain("a fill whose output or terms could not be read");
   });
 
   it("answers false for a page older than the ties it kept", async () => {

@@ -880,7 +880,10 @@ export class CantonClient {
    */
   async queryActiveContractsSlice(
     filter: ActiveContractsFilter,
-    limit: number
+    limit: number,
+    /** The ACS as of this offset instead of the ledger end. It must not be below
+     *  the participant's pruned offset (refused with PARTICIPANT_PRUNED_DATA_ACCESSED). */
+    atOffset?: number
   ): Promise<{ events: CreatedEvent[]; complete: boolean; limit: number }> {
     if (!Number.isInteger(limit) || limit < 1) {
       throw new CantonError(
@@ -888,11 +891,17 @@ export class CantonClient {
         "INVALID_ARGUMENT"
       );
     }
-    const end = await this.getLedgerEnd();
+    if (atOffset !== undefined && (!Number.isSafeInteger(atOffset) || atOffset < 0)) {
+      throw new CantonError(
+        `queryActiveContractsSlice: atOffset must be a non-negative integer (got ${atOffset})`,
+        "INVALID_ARGUMENT"
+      );
+    }
+    const at = atOffset ?? (await this.getLedgerEnd()).offset;
     let used = this.nodeListCap === undefined ? limit : Math.min(limit, this.nodeListCap);
     let page: { events: CreatedEvent[]; rows: number };
     try {
-      page = await this.activeContractsPage(filter, end.offset, used);
+      page = await this.activeContractsPage(filter, at, used);
     } catch (err) {
       const cap =
         err instanceof CantonError && err.code === "ACS_LIMIT_EXCEEDED"
@@ -901,7 +910,7 @@ export class CantonClient {
       if (cap === undefined || cap >= used) throw err;
       this.nodeListCap = cap;
       used = cap;
-      page = await this.activeContractsPage(filter, end.offset, used);
+      page = await this.activeContractsPage(filter, at, used);
     }
     // Completeness is decided on the ROWS the participant returned, not on the
     // events we kept: an entry without a created event (e.g. an in-flight

@@ -41,6 +41,7 @@ import {
 import { clientIp, hasTrustedKey, ipBucket, timingSafeEqualStr, trustedKeyIndex } from "./common.js";
 import { createGithubActionsBlock, type IpRangeBlock } from "../github-actions-block.js";
 import {
+  TC_UPDATES_MAX_LIMIT,
   parseTradecraftUpdatesQuery,
   prunedOffsetOf,
   summarizeTradecraftPage,
@@ -2954,6 +2955,18 @@ export async function registerWalletRoutes(
           orderCidsComplete = await tagFromFillIndex(fillIndexes, { participant, party }, { after: page.from, next, end, updates }, {
             read: (beginExclusive, endInclusive, limit) =>
               readKept(participant, readUpdates, { filter, beginExclusive, endInclusive, limit }, prunedLog),
+            // What the party held where the participant's history now starts: its Tradecraft
+            // allocations and open orders (one ACS read, only when the index starts there).
+            ...(client.queryActiveContractsSlice
+              ? {
+                  heldAt: async (offset: number) => {
+                    const slice = await client.queryActiveContractsSlice!(filter, TC_UPDATES_MAX_LIMIT, offset);
+                    if (!slice.complete) return undefined;
+                    const held = { updateId: `held@${offset}`, offset, events: slice.events.map((ev) => ({ CreatedEvent: ev })) };
+                    return summarizeTradecraftPage(party, [held]);
+                  },
+                }
+              : {}),
             ledgerEnd: async () => (await client.getLedgerEnd()).offset,
             allowRead: () => readBudget(req),
             warn: (detail, message) => req.log.warn({ party, ...detail }, `wallet relay tradecraft-updates: ${message}`),
