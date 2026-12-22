@@ -20,12 +20,11 @@
  * bucket and settle the same transaction twice. The recomputed value has one
  * spelling and is provably bound to the bytes we would relay.
  *
- * FAIL-OPEN, BOTH DIRECTIONS. A database outage must never block a settle: an
- * unavailable read reports "not seen" (we relay, which is correct but costs
- * traffic) and an unavailable write reports success (the funds already moved;
- * failing the response would be worse than losing the record). This store is a
- * cost guard, not a correctness guard, and it is written to degrade rather than
- * to refuse.
+ * FAIL-OPEN ON WRITES. An unavailable write reports success (the funds already
+ * moved; failing the response would be worse than losing the record). An
+ * unavailable READ rejects instead of reporting "not seen": the store also
+ * keeps tombstones of bytes the payer was told are dead, and /settle decides
+ * whether to refuse (mark enforced) or relay as before.
  */
 import {
   createFacilitatorPool,
@@ -41,6 +40,8 @@ import {
  *   "dispatched"  we handed this submission to the participant and did NOT see
  *                 the outcome. It may be on the ledger. We do not know.
  *   "settled"     we saw the updateId. The money moved.
+ *   "rejected"    the relay was refused for good and the payer was told that
+ *                 nothing moved: these bytes are never relayed again.
  *
  * The middle state used to be unrepresentable: rows were written only AFTER the
  * funds-moved gate, so a dispatch whose answer never arrived left nothing
@@ -53,6 +54,10 @@ import {
  */
 export type InlineSettleRecord =
   | { state: "settled"; updateId: string }
+  /** Terminal: the relay of these bytes was refused for good, the payer was
+   *  told nothing moved with `errorReason`, and the bytes are never relayed
+   *  again. */
+  | { state: "rejected"; errorReason: string }
   /** Carries what a later resolve needs to go and LOOK: which submission, and
    *  the ledger offset captured just before it was sent. Both may be absent on
    *  a row written by an older build — the caller then still refuses to relay,
@@ -68,7 +73,9 @@ export type InlineSettleRecord =
     };
 
 export interface InlineSettleStore {
-  /** What we know about this transaction, or null if we have never seen it. */
+  /** What we know about this transaction, or null if we have never seen it.
+   *  Rejects when the store cannot be read: the caller decides whether that
+   *  may read as "never seen". */
   getRecord(txHashHex: string): Promise<InlineSettleRecord | null>;
   /**
    * Write the INTENT to submit, BEFORE handing anything to the participant.
@@ -96,10 +103,23 @@ export interface InlineSettleStore {
    * Without this the marker is too strong: a payment that provably failed would
    * be answered 503 forever and could never be retried. The marker must mean
    * "we cannot tell", not "we once tried".
+   *
+   * Only the mark of `submissionId`: a relay that finishes late must not drop
+   * the mark of a newer relay of the same bytes.
    */
-  clearDispatched(txHashHex: string): Promise<void>;
+  clearDispatched(txHashHex: string, submissionId: string): Promise<void>;
+  /**
+   * Turn the "dispatched" mark of `submissionId` into a "rejected" tombstone
+   * answered with `errorReason`, kept until the sweep. False when it could not
+   * be written (no such mark, or the database failed): the caller must then
+   * not tell the payer that nothing moved.
+   */
+  recordRejected(txHashHex: string, submissionId: string, errorReason: string): Promise<boolean>;
   /** Delete records older than `maxAgeMs`. Returns how many were removed. */
   sweep(maxAgeMs: number): Promise<number>;
+  /** "dispatched" records older than `minAgeMs`. Rejects when the store
+   *  cannot be read. */
+  countOpenDispatched(minAgeMs: number): Promise<number>;
 }
 
 export interface InMemoryInlineSettleStoreOptions {
@@ -124,6 +144,7 @@ export function createInMemoryInlineSettleStore(
       submissionId?: string;
       beginExclusive?: number;
       participant?: string;
+      rejected?: string;
     }
   >();
   const evict = (): void => {
@@ -138,6 +159,7 @@ export function createInMemoryInlineSettleStore(
       const r = rows.get(txHashHex);
       if (!r) return null;
       if (r.updateId !== null) return { state: "settled", updateId: r.updateId };
+      if (r.rejected !== undefined) return { state: "rejected", errorReason: r.rejected };
       return {
         state: "dispatched",
         ...(r.submissionId !== undefined ? { submissionId: r.submissionId } : {}),
@@ -166,9 +188,17 @@ export function createInMemoryInlineSettleStore(
       evict();
       return true;
     },
-    async clearDispatched(txHashHex) {
+    async clearDispatched(txHashHex, submissionId) {
       const r = rows.get(txHashHex);
-      if (r && r.updateId === null) rows.delete(txHashHex);
+      if (r && r.updateId === null && r.rejected === undefined && r.submissionId === submissionId) {
+        rows.delete(txHashHex);
+      }
+    },
+    async recordRejected(txHashHex, submissionId, errorReason) {
+      const r = rows.get(txHashHex);
+      if (!r || r.updateId !== null || r.submissionId !== submissionId) return false;
+      r.rejected = errorReason;
+      return true;
     },
     async sweep(maxAgeMs) {
       const cutoff = now() - maxAgeMs;
@@ -180,6 +210,14 @@ export function createInMemoryInlineSettleStore(
         }
       }
       return removed;
+    },
+    async countOpenDispatched(minAgeMs) {
+      const cutoff = now() - minAgeMs;
+      let open = 0;
+      for (const v of rows.values()) {
+        if (v.updateId === null && v.rejected === undefined && v.at < cutoff) open++;
+      }
+      return open;
     },
   };
 }
@@ -233,6 +271,9 @@ export function createPostgresInlineSettleStore(
             []
           )
         )
+        .then(() =>
+          exec.query(`ALTER TABLE inline_settles ADD COLUMN IF NOT EXISTS rejected text`, [])
+        )
         .then(() => undefined);
       // Clear the memo on failure so a LATER call retries the DDL. Without this
       // one transient error — a restart, a failover, a saturated pool — leaves a
@@ -253,7 +294,7 @@ export function createPostgresInlineSettleStore(
       try {
         await ensure();
         const r = await exec.query(
-          `SELECT update_id, submission_id, begin_exclusive, participant
+          `SELECT update_id, submission_id, begin_exclusive, participant, rejected
              FROM inline_settles WHERE tx_hash = $1`,
           [txHashHex]
         );
@@ -263,12 +304,14 @@ export function createPostgresInlineSettleStore(
               submission_id?: string | null;
               begin_exclusive?: string | number | null;
               participant?: string | null;
+              rejected?: string | null;
             }>
           | undefined;
         if (!rows || rows.length === 0) return null;
         const row = rows[0]!;
         const updateId = row.update_id ?? null;
         if (updateId !== null) return { state: "settled" as const, updateId };
+        if (row.rejected) return { state: "rejected" as const, errorReason: row.rejected };
         // pg returns bigint as a string; Number() is safe for a ledger offset
         // and NaN would be worse than absent, so it is filtered out.
         const off =
@@ -282,14 +325,11 @@ export function createPostgresInlineSettleStore(
           ...(row.participant ? { participant: row.participant } : {}),
         };
       } catch (err) {
-        // Fail-open, and say plainly what that now costs. Before the dispatch
-        // marker existed this only meant "we relay again and burn traffic". It
-        // now ALSO means we cannot see that a submission is already in flight,
-        // so on a dead database this endpoint degrades to exactly the old
-        // behaviour. Refusing instead would take the whole money path down on a
-        // DB blip, which this repo has already had to reverse once.
+        // Not "never seen": a tombstone may be behind the failure, and reading
+        // it as no row would relay bytes the payer was told are dead. The
+        // caller decides whether to fail open.
         onError("getRecord", err);
-        return null;
+        throw err;
       }
     },
     async recordDispatched(txHashHex, meta) {
@@ -332,17 +372,32 @@ export function createPostgresInlineSettleStore(
         return true;
       }
     },
-    async clearDispatched(txHashHex) {
+    async clearDispatched(txHashHex, submissionId) {
       try {
         await ensure();
         await exec.query(
-          `DELETE FROM inline_settles WHERE tx_hash = $1 AND update_id IS NULL`,
-          [txHashHex]
+          `DELETE FROM inline_settles
+            WHERE tx_hash = $1 AND update_id IS NULL AND rejected IS NULL AND submission_id = $2`,
+          [txHashHex, submissionId]
         );
       } catch (err) {
         // Leaving a stale marker costs a 503 on a retry of a payment that
         // failed anyway; it never costs money. Not worth failing the response.
         onError("clearDispatched", err);
+      }
+    },
+    async recordRejected(txHashHex, submissionId, errorReason) {
+      try {
+        await ensure();
+        const r = await exec.query(
+          `UPDATE inline_settles SET rejected = $3
+            WHERE tx_hash = $1 AND update_id IS NULL AND submission_id = $2`,
+          [txHashHex, submissionId, errorReason]
+        );
+        return (r.rowCount ?? 0) > 0;
+      } catch (err) {
+        onError("recordRejected", err);
+        return false;
       }
     },
     async sweep(maxAgeMs) {
@@ -359,6 +414,18 @@ export function createPostgresInlineSettleStore(
         return 0;
       }
     },
+    async countOpenDispatched(minAgeMs) {
+      await ensure();
+      const r = await exec.query(
+        `SELECT count(*)::int AS open FROM inline_settles
+          WHERE update_id IS NULL AND rejected IS NULL
+            AND settled_at < now() - ($1::bigint * interval '1 millisecond')`,
+        [String(Math.max(0, Math.floor(minAgeMs)))]
+      );
+      const open = Number((r.rows as Array<{ open?: unknown }> | undefined)?.[0]?.open);
+      if (!Number.isFinite(open)) throw new Error("open dispatch mark count returned no number");
+      return open;
+    },
   };
 }
 
@@ -370,8 +437,8 @@ export interface CreateInlineSettleStoreOptions {
 
 /**
  * Postgres when a database is configured, in-memory otherwise. An in-memory
- * store is correct for a single process and simply forgets across a restart —
- * the window in which a retry would re-relay, which the ledger still refuses.
+ * store forgets across a restart, tombstones included, and bytes whose payer
+ * was told to pay again can then be relayed and commit: enforce needs Postgres.
  */
 export function createInlineSettleStore(
   opts: CreateInlineSettleStoreOptions = {}

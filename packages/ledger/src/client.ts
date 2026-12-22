@@ -38,6 +38,9 @@ export interface CantonClientOptions {
   packageName: string;
   /** Request timeout. Defaults to 10s. */
   timeoutMs?: number;
+  /** How long pollCompletionUpdateId waits for a completion. Defaults to 40s,
+   *  past the 30 s after sequencing at which a mediator timeout is reported. */
+  completionWaitMs?: number;
   /** Override the fetch implementation. Defaults to `globalThis.fetch`. */
   fetch?: typeof globalThis.fetch;
 }
@@ -320,6 +323,8 @@ export class CantonError extends Error {
 }
 
 const DEFAULT_TIMEOUT_MS = 10_000;
+const DEFAULT_COMPLETION_WAIT_MS = 40_000;
+const COMPLETION_POLL_MS = 600;
 
 /** What `/v2/updates` may return for a transactions-only update format. */
 const UPDATE_KINDS = new Set(["Transaction", "OffsetCheckpoint", "Reassignment", "TopologyTransaction"]);
@@ -338,6 +343,7 @@ function nodeListLimit(responseBody: string | undefined): number | undefined {
 export class CantonClient {
   private readonly fetchFn: typeof globalThis.fetch;
   private readonly timeoutMs: number;
+  private readonly completionWaitMs: number;
   /** The participant's list cap, once a refusal has named it (see
    *  queryActiveContractsSlice). Later slices start at it instead of being
    *  refused again. */
@@ -346,6 +352,7 @@ export class CantonClient {
   constructor(private readonly opts: CantonClientOptions) {
     this.fetchFn = opts.fetch ?? globalThis.fetch;
     this.timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    this.completionWaitMs = opts.completionWaitMs ?? DEFAULT_COMPLETION_WAIT_MS;
   }
 
   /**
@@ -467,12 +474,14 @@ export class CantonClient {
    * Returns the resulting `updateId`.
    */
   async interactiveSubmissionExecute(
-    body: InteractiveExecuteBody
+    body: InteractiveExecuteBody,
+    /** Shorter than the client's own timeout, for a caller with a deadline. */
+    opts: { timeoutMs?: number } = {}
   ): Promise<InteractiveExecuteResult> {
-    const response = await this.post<{
+    const response = await this.request<{
       updateId?: string;
       completionOffset?: number;
-    }>("/v2/interactive-submission/execute", body);
+    }>("POST", "/v2/interactive-submission/execute", body, opts.timeoutMs);
     // The participant's /execute is async: it returns {} and the updateId
     // arrives on the completion stream (poll via pollCompletionUpdateId). Do not
     // throw on a missing updateId here; callers that need it poll the completion.
@@ -1169,53 +1178,108 @@ export class CantonClient {
     beginExclusive: number
   ): Promise<
     | { kind: "settled"; updateId: string }
-    | { kind: "rejected"; message: string }
+    | {
+        kind: "rejected";
+        message: string;
+        /** The completion's status as the participant sent it, `details`
+         *  (e.g. ErrorInfo metadata) included. */
+        status: { code?: number; message?: string; details?: unknown };
+      }
     | { kind: "absent" }
   > {
-    for (const v of await this.readCompletions(userId, party, beginExclusive)) {
+    return (await this.readCompletion(userId, party, submissionId, beginExclusive)).found;
+  }
+
+  /** findCompletion, plus why the stream could not be read when it could not
+   *  (that read then counts as "absent"). */
+  private async readCompletion(
+    userId: string,
+    party: string,
+    submissionId: string,
+    beginExclusive: number
+  ): Promise<{ found: Awaited<ReturnType<CantonClient["findCompletion"]>>; error?: string }> {
+    const { values, error } = await this.readCompletions(userId, party, beginExclusive);
+    for (const v of values) {
       if (v.submissionId !== submissionId) continue;
       if (!v.status || v.status.code === 0) {
-        return { kind: "settled", updateId: v.updateId ?? "" };
+        return { found: { kind: "settled", updateId: v.updateId ?? "" } };
       }
       return {
-        kind: "rejected",
-        message: v.status.message || `status ${v.status.code}`,
+        found: {
+          kind: "rejected",
+          message: v.status.message || `status ${v.status.code}`,
+          status: v.status,
+        },
       };
     }
-    return { kind: "absent" };
+    return { found: { kind: "absent" }, ...(error !== undefined ? { error } : {}) };
   }
 
   /**
    * Poll the completion stream for the updateId of an interactive submission.
    * /execute is async (returns {}); the updateId lands on the completion keyed
    * by submissionId. Throws SUBMISSION_FAILED if that completion carries a
-   * non-zero status code.
+   * non-zero status code, with that status on the error's non-enumerable
+   * `completionStatus` (so error logs keep their shape), and INVALID_RESPONSE
+   * if none arrives within `completionWaitMs` or by `opts.deadline` (epoch ms),
+   * whichever comes first, with the time waited, the reads and the last read
+   * error on its non-enumerable `completionWait`, or if the completion carries
+   * no updateId.
    */
   async pollCompletionUpdateId(
     userId: string,
     party: string,
     submissionId: string,
-    beginExclusive: number
+    beginExclusive: number,
+    opts: { deadline?: number } = {}
   ): Promise<string> {
-    for (let attempt = 0; attempt < 20; attempt++) {
-      const found = await this.findCompletion(
-        userId,
-        party,
-        submissionId,
-        beginExclusive
-      );
-      if (found.kind === "settled") return found.updateId;
-      if (found.kind === "rejected") {
+    const started = Date.now();
+    const deadline = Math.min(started + this.completionWaitMs, opts.deadline ?? Infinity);
+    let reads = 0;
+    let failedReads = 0;
+    let lastError: string | undefined;
+    for (;;) {
+      const { found, error } = await this.readCompletion(userId, party, submissionId, beginExclusive);
+      reads++;
+      if (error !== undefined) {
+        failedReads++;
+        lastError = error;
+      }
+      if (found.kind === "settled") {
+        if (found.updateId) return found.updateId;
         throw new CantonError(
-          `interactive submission rejected: ${found.message}`,
-          "SUBMISSION_FAILED"
+          `completion for ${submissionId} accepted it without an updateId`,
+          "INVALID_RESPONSE"
         );
       }
-      await new Promise((r) => setTimeout(r, 600));
+      if (found.kind === "rejected") {
+        throw Object.defineProperty(
+          new CantonError(`interactive submission rejected: ${found.message}`, "SUBMISSION_FAILED"),
+          "completionStatus",
+          { value: found.status }
+        );
+      }
+      const left = deadline - Date.now();
+      if (left <= 0) break;
+      await new Promise((r) => setTimeout(r, Math.min(COMPLETION_POLL_MS, left)));
     }
-    throw new CantonError(
-      "no completion for submissionId within timeout",
-      "INVALID_RESPONSE"
+    // Counts only in the message: transport text such as "aborted" would read
+    // as a traffic failure to callers that match on it. The rest rides along
+    // on `completionWait`, not enumerable.
+    throw Object.defineProperty(
+      new CantonError(
+        `no completion for ${submissionId}: ${reads} reads, ${failedReads} failed`,
+        "INVALID_RESPONSE"
+      ),
+      "completionWait",
+      {
+        value: {
+          waitedMs: Date.now() - started,
+          reads,
+          failedReads,
+          ...(lastError !== undefined ? { lastError } : {}),
+        },
+      }
     );
   }
 
@@ -1335,19 +1399,22 @@ export class CantonClient {
       );
   }
 
+  /** The completion stream from `beginExclusive`; a read that fails returns
+   *  no completions and says why in `error`. */
   private async readCompletions(
     userId: string,
     party: string,
     beginExclusive: number
-  ): Promise<
-    Array<{
+  ): Promise<{
+    values: Array<{
       commandId?: string;
       submissionId?: string;
       updateId?: string;
       offset?: number;
-      status?: { code?: number; message?: string };
-    }>
-  > {
+      status?: { code?: number; message?: string; details?: unknown };
+    }>;
+    error?: string;
+  }> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 2000);
     try {
@@ -1364,7 +1431,7 @@ export class CantonClient {
           signal: controller.signal,
         }
       );
-      if (!res.ok || !res.body) return [];
+      if (!res.ok || !res.body) return { values: [], error: `HTTP ${res.status}` };
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
       let buf = "";
@@ -1379,24 +1446,28 @@ export class CantonClient {
         /* aborted by timeout — parse what we have */
       }
       let str = buf.trim();
-      if (!str.startsWith("[")) return [];
+      if (!str.startsWith("[")) {
+        return { values: [], error: str ? "body is not a JSON array" : "no data before the read limit" };
+      }
       if (!str.endsWith("]")) str = str.replace(/,\s*$/, "") + "]";
       const arr = JSON.parse(str) as Array<{
         completionResponse?: { Completion?: { value?: unknown } };
       }>;
-      return arr
-        .map((c) => c.completionResponse?.Completion?.value)
-        .filter(
-          (v): v is {
-            commandId?: string;
-            submissionId?: string;
-            updateId?: string;
-            offset?: number;
-            status?: { code?: number; message?: string };
-          } => !!v
-        );
-    } catch {
-      return [];
+      return {
+        values: arr
+          .map((c) => c.completionResponse?.Completion?.value)
+          .filter(
+            (v): v is {
+              commandId?: string;
+              submissionId?: string;
+              updateId?: string;
+              offset?: number;
+              status?: { code?: number; message?: string; details?: unknown };
+            } => !!v
+          ),
+      };
+    } catch (err) {
+      return { values: [], error: err instanceof Error ? err.message : String(err) };
     } finally {
       clearTimeout(timer);
     }
@@ -1405,15 +1476,32 @@ export class CantonClient {
   private async request<T>(
     method: "GET" | "POST",
     path: string,
-    body?: unknown
+    body?: unknown,
+    /** The caller's own budget, counted from this call. */
+    timeoutMs?: number
   ): Promise<T> {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    const callerDeadline = timeoutMs !== undefined ? Date.now() + timeoutMs : Infinity;
+    // The token comes before the abort timer: a slow refresh must never read
+    // as a request the participant did not answer.
+    let tok: string;
     try {
-      const tok =
-        typeof this.opts.token === "string"
-          ? this.opts.token
-          : await this.opts.token();
+      tok = typeof this.opts.token === "string" ? this.opts.token : await this.opts.token();
+    } catch (err) {
+      if (err instanceof CantonError) throw err;
+      throw new CantonError(
+        `${method} ${path} failed: ${err instanceof Error ? err.message : String(err)}`,
+        "TRANSPORT_ERROR"
+      );
+    }
+    const limit = Math.min(this.timeoutMs, callerDeadline - Date.now());
+    // An abort, even at 0 ms, can still deliver the request: with no time
+    // left it is not sent at all.
+    if (limit <= 0) {
+      throw new CantonError(`${method} ${path} not sent: no time left before the caller's deadline`, "NOT_SENT");
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), limit);
+    try {
       const init: RequestInit = {
         method,
         headers: {
@@ -1438,7 +1526,7 @@ export class CantonClient {
       if (err instanceof CantonError) throw err;
       if (err instanceof Error && err.name === "AbortError") {
         throw new CantonError(
-          `${method} ${path} aborted after ${this.timeoutMs}ms`,
+          `${method} ${path} aborted after ${limit}ms`,
           "TIMEOUT"
         );
       }

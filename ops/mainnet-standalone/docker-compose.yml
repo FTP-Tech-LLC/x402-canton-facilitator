@@ -35,9 +35,10 @@ services:
       options: { max-size: "10m", max-file: "5" }
 
   facilitator:
-    # A /settle can wait about 57s on the ledger and shutdown drains for up to
-    # 55s. Docker's default 10s stop would kill a payment mid-flight.
-    stop_grace_period: 70s
+    # A /settle can take its settle deadline (55s by default, at most 60s) and
+    # shutdown drains 10s past it. Docker's default 10s stop would kill a
+    # payment mid-flight.
+    stop_grace_period: 80s
     image: ${IMAGE_TAG:?set IMAGE_TAG to the facilitator image, e.g. canton-x402-facilitator:<tag>}
     container_name: x402-facilitator
     restart: unless-stopped
@@ -56,6 +57,7 @@ services:
       CANTON_SYNCHRONIZER_ID: ${CANTON_SYNCHRONIZER_ID:?missing CANTON_SYNCHRONIZER_ID}
       CANTON_USER_ID: ${CANTON_USER_ID:?missing CANTON_USER_ID}
       CANTON_FACILITATOR_MEMBER_ID:
+      CANTON_X402_TRAFFIC_WARN_REMAINING_MB:
 
       # Scan
       CANTON_SCAN_URL: ${CANTON_SCAN_URL:?missing CANTON_SCAN_URL}
@@ -76,6 +78,8 @@ services:
       CANTON_X402_TF_ENABLED: ${CANTON_X402_TF_ENABLED:-false}
       CANTON_X402_TF_DEFAULT_EXECUTE_BEFORE_S:
       CANTON_X402_TF_MAX_EXECUTE_BEFORE_S:
+      CANTON_X402_COMPLETION_WAIT_MS:
+      CANTON_X402_SETTLE_DEADLINE_MS:
       CANTON_X402_TOPOLOGY_READER_URL:
       CANTON_X402_TOPOLOGY_READER_TOKEN:
       CANTON_X402_TOPOLOGY_READER_STALE_HOURS:

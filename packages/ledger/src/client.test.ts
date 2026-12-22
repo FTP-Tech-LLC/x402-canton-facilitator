@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { CantonClient, CantonError, cantonErrorId, completeArrayElements } from "./client.js";
 
 const URL = "http://canton.test";
@@ -715,6 +715,48 @@ describe("CantonClient timeouts", () => {
 
     await expect(c.getLedgerEnd()).rejects.toThrow();
     expect(aborted).toBe(true);
+  });
+
+  it("an execute with no time left is not sent at all", async () => {
+    const fetch = vi.fn() as unknown as typeof globalThis.fetch;
+    const c = new CantonClient({ participantUrl: URL, token: TOKEN, packageName: PKG, fetch });
+    for (const timeoutMs of [0, -4000]) {
+      await expect(c.interactiveSubmissionExecute({} as never, { timeoutMs })).rejects.toMatchObject({ code: "NOT_SENT" });
+    }
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("a slow token refresh is not counted against the request", async () => {
+    const slowToken = () => new Promise<string>((r) => setTimeout(() => r("t"), 100));
+    const fetch = makeFetch(({ init }) => {
+      if (init.signal?.aborted) throw new DOMException("This operation was aborted", "AbortError");
+      return { body: { offset: 7 } };
+    });
+    const c = new CantonClient({ participantUrl: URL, token: slowToken, packageName: PKG, timeoutMs: 50, fetch });
+    expect(await c.getLedgerEnd()).toEqual({ offset: 7 });
+  });
+
+  it("an execute whose budget a slow token used up is not sent, rather than timed out", async () => {
+    const slowToken = () => new Promise<string>((r) => setTimeout(() => r("t"), 100));
+    const fetch = vi.fn() as unknown as typeof globalThis.fetch;
+    const c = new CantonClient({ participantUrl: URL, token: slowToken, packageName: PKG, fetch });
+    await expect(c.interactiveSubmissionExecute({} as never, { timeoutMs: 50 })).rejects.toMatchObject({ code: "NOT_SENT" });
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("an execute with a shorter timeout of its own is cut at that one", async () => {
+    const hanging: typeof globalThis.fetch = vi.fn(
+      async (_input: RequestInfo | URL, init?: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(Object.assign(new Error("aborted"), { name: "AbortError" })));
+        })
+    ) as typeof globalThis.fetch;
+    const c = new CantonClient({ participantUrl: URL, token: TOKEN, packageName: PKG, timeoutMs: 60_000, fetch: hanging });
+    const started = Date.now();
+    await expect(
+      c.interactiveSubmissionExecute({} as never, { timeoutMs: 30 })
+    ).rejects.toMatchObject({ code: "TIMEOUT", message: "POST /v2/interactive-submission/execute aborted after 30ms" });
+    expect(Date.now() - started).toBeLessThan(5_000);
   });
 });
 
@@ -1859,6 +1901,149 @@ describe("CantonClient.findCommandCompletions", () => {
     expect(await makeClient(fetch).findCommandCompletions("u", "p", "c", 0)).toEqual([
       { submissionId: "s1", updateId: "u1", offset: 3 },
     ]);
+  });
+});
+
+describe("CantonClient.pollCompletionUpdateId", () => {
+  const TIMED_OUT =
+    "MEDIATOR_SAYS_TX_TIMED_OUT(2,0): Rejected transaction as the mediator did not receive sufficient confirmations within the expected timeframe.";
+  const completion = (v: Record<string, unknown>) => ({ completionResponse: { Completion: { value: v } } });
+
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  });
+  afterEach(() => vi.useRealTimers());
+
+  /** A completion stream that shows `value` once `afterMs` has passed. */
+  function streamAt(afterMs: number, value: Record<string, unknown>) {
+    const t0 = Date.now();
+    const reads: number[] = [];
+    const fetch = makeFetch(() => {
+      reads.push(Date.now() - t0);
+      return { body: Date.now() - t0 >= afterMs ? [completion(value)] : [] };
+    });
+    return { fetch, reads };
+  }
+
+  function track(p: Promise<string>) {
+    const state: { done: boolean; value?: string; error?: unknown } = { done: false };
+    p.then(
+      (value) => Object.assign(state, { done: true, value }),
+      (error) => Object.assign(state, { done: true, error })
+    );
+    return state;
+  }
+
+  it("returns at once when the completion is already there", async () => {
+    const { fetch, reads } = streamAt(0, { submissionId: "sub-1", updateId: "u1", status: { code: 0 } });
+    const r = track(makeClient(fetch).pollCompletionUpdateId("u", "p", "sub-1", 0));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(r).toEqual({ done: true, value: "u1" });
+    expect(reads).toEqual([0]);
+  });
+
+  it("sees a mediator timeout reported 30 s on, where 20 × 600 ms gave up at 12 s", async () => {
+    const { fetch } = streamAt(30_000, { submissionId: "sub-1", status: { code: 10, message: TIMED_OUT } });
+    const r = track(makeClient(fetch).pollCompletionUpdateId("u", "p", "sub-1", 0));
+    await vi.advanceTimersByTimeAsync(12_600);
+    expect(r.done).toBe(false);
+    await vi.advanceTimersByTimeAsync(18_000);
+    expect(r.done).toBe(true);
+    expect(r.error).toBeInstanceOf(CantonError);
+    expect(r.error).toMatchObject({
+      code: "SUBMISSION_FAILED",
+      message: `interactive submission rejected: ${TIMED_OUT}`,
+    });
+  });
+
+  it("keeps the rejected completion's full status on the error, out of its enumerable fields", async () => {
+    const status = {
+      code: 10,
+      message: TIMED_OUT,
+      details: [
+        { reason: "MEDIATOR_SAYS_TX_TIMED_OUT", metadata: { unresponsiveParties: "excellar-issuer::1220aa", category: "2" } },
+        { retryDelay: { seconds: 1 } },
+      ],
+    };
+    const { fetch } = streamAt(0, { submissionId: "sub-1", status });
+    const client = makeClient(fetch);
+    expect(await client.findCompletion("u", "p", "sub-1", 0)).toEqual({ kind: "rejected", message: TIMED_OUT, status });
+    const r = track(client.pollCompletionUpdateId("u", "p", "sub-1", 0));
+    await vi.advanceTimersByTimeAsync(0);
+    expect((r.error as { completionStatus?: unknown }).completionStatus).toEqual(status);
+    expect(Object.keys(r.error as object)).not.toContain("completionStatus");
+    expect(JSON.stringify(r.error)).not.toContain("unresponsiveParties");
+  });
+
+  it("gives up with INVALID_RESPONSE at the deadline, reading every 600 ms until then", async () => {
+    const { fetch, reads } = streamAt(Infinity, {});
+    const r = track(makeClient(fetch).pollCompletionUpdateId("u", "p", "sub-1", 0));
+    await vi.advanceTimersByTimeAsync(39_000);
+    expect(r.done).toBe(false);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(r.done).toBe(true);
+    expect(r.error).toMatchObject({ code: "INVALID_RESPONSE" });
+    expect((r.error as Error).message).toBe(`no completion for sub-1: ${reads.length} reads, 0 failed`);
+    expect((r.error as { completionWait?: unknown }).completionWait).toEqual({ waitedMs: 40_000, reads: reads.length, failedReads: 0 });
+    expect(reads.at(-1)).toBe(40_000);
+    const gaps = reads.slice(1).map((t, i) => t - reads[i]!);
+    expect(gaps.slice(0, -1).every((g) => g === 600)).toBe(true);
+    expect(gaps.at(-1)).toBeLessThanOrEqual(600);
+  });
+
+  it("ends at a deadline the caller gives, when that comes first", async () => {
+    const { fetch, reads } = streamAt(Infinity, {});
+    const r = track(makeClient(fetch).pollCompletionUpdateId("u", "p", "sub-1", 0, { deadline: Date.now() + 5_000 }));
+    await vi.advanceTimersByTimeAsync(4_900);
+    expect(r.done).toBe(false);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(r.error).toMatchObject({ code: "INVALID_RESPONSE" });
+    expect(reads.at(-1)).toBe(5_000);
+  });
+
+  it("counts the reads that failed; the last error rides along, never in the message", async () => {
+    const fetch = makeFetch(() => ({ status: 401, body: "unauthorized" }));
+    const client = new CantonClient({ participantUrl: URL, token: TOKEN, packageName: PKG, fetch, completionWaitMs: 1_200 });
+    const r = track(client.pollCompletionUpdateId("u", "p", "sub-1", 0));
+    await vi.advanceTimersByTimeAsync(1_300);
+    expect(r.error).toMatchObject({ code: "INVALID_RESPONSE", message: "no completion for sub-1: 3 reads, 3 failed" });
+    expect((r.error as { completionWait?: unknown }).completionWait).toEqual({
+      waitedMs: 1_200,
+      reads: 3,
+      failedReads: 3,
+      lastError: "HTTP 401",
+    });
+    expect(Object.keys(r.error as object)).not.toContain("completionWait");
+  });
+
+  it("an aborted read leaves no transport text in the message", async () => {
+    const aborted = vi.fn(async () => {
+      throw new DOMException("This operation was aborted", "AbortError");
+    }) as unknown as typeof globalThis.fetch;
+    const client = new CantonClient({ participantUrl: URL, token: TOKEN, packageName: PKG, fetch: aborted, completionWaitMs: 600 });
+    const r = track(client.pollCompletionUpdateId("u", "p", "sub-1", 0));
+    await vi.advanceTimersByTimeAsync(700);
+    expect((r.error as Error).message).toBe("no completion for sub-1: 2 reads, 2 failed");
+    expect((r.error as Error).message).not.toMatch(/abort/i);
+    expect((r.error as { completionWait?: { lastError?: string } }).completionWait?.lastError).toBe("This operation was aborted");
+  });
+
+  it("an accepted completion without an updateId is not a success", async () => {
+    const { fetch, reads } = streamAt(0, { submissionId: "sub-1", status: { code: 0 } });
+    const r = track(makeClient(fetch).pollCompletionUpdateId("u", "p", "sub-1", 0));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(r.error).toMatchObject({ code: "INVALID_RESPONSE", message: "completion for sub-1 accepted it without an updateId" });
+    expect(reads).toHaveLength(1);
+  });
+
+  it("waits as long as completionWaitMs says", async () => {
+    const { fetch } = streamAt(Infinity, {});
+    const client = new CantonClient({ participantUrl: URL, token: TOKEN, packageName: PKG, fetch, completionWaitMs: 5_000 });
+    const r = track(client.pollCompletionUpdateId("u", "p", "sub-1", 0));
+    await vi.advanceTimersByTimeAsync(4_800);
+    expect(r.done).toBe(false);
+    await vi.advanceTimersByTimeAsync(600);
+    expect(r.error).toMatchObject({ code: "INVALID_RESPONSE" });
   });
 });
 

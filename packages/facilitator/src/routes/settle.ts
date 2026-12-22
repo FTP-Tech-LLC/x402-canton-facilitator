@@ -19,10 +19,11 @@ import {
   type SlidingWindowConfig,
   type CircuitBreakerConfig,
 } from "../rate-limit.js";
-import { validateFacilitatorRequestShape } from "./validate-body.js";
+import { PAYMENT_BODY_LIMIT, validateFacilitatorRequestShape } from "./validate-body.js";
 import { claimedRepeatKey, inlineRepeatOf, isInlineCarriage } from "./inline-transfer.js";
 import { ScanBudgetRefusedError } from "../scan-budget.js";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { AsyncLocalStorage } from "node:async_hooks";
 
 /**
  * Rate-limit bucket for ONE payment, whichever carriage brought it.
@@ -75,13 +76,17 @@ export function settlePaymentRateKey(payload: unknown): string | null {
   return null;
 }
 import { canonicalTxHashHex } from "../canton/payer-proof.js";
-import { SubmissionOutcomeUnknownError } from "../canton/transfer-factory.js";
+import { SUBMIT_FLOOR_MS, SubmissionOutcomeUnknownError } from "../canton/transfer-factory.js";
 import type { TransferFactoryService } from "../canton/transfer-factory.js";
 import {
+  completionWaitOf,
+  isFinalRejection,
   isInputContentionError,
   isInsufficientFundsError,
+  isMediatorTimeoutError,
+  unresponsiveParties,
 } from "../canton/ledger-errors.js";
-import type { InlineSettleStore } from "../db/inline-settle-store.js";
+import type { InlineSettleRecord, InlineSettleStore } from "../db/inline-settle-store.js";
 import type { AttributionStore } from "../db/attribution-store.js";
 import type { FacilitatorMetrics, SettleResult } from "../metrics.js";
 
@@ -107,14 +112,17 @@ export interface SettleRouteServices extends ValidationServices {
   /**
    * Rollout stage for the unknown-outcome guard (config.settleDispatchMarkMode).
    *
-   *   off      nothing written, nothing read — byte-identical to the build
-   *            that ran before this guard existed. THE DEFAULT.
+   *   off      no mark is written, and one found reads as never seen.
+   *            THE DEFAULT.
    *   observe  the mark is written, and meeting an unresolved one is counted
-   *            and logged — then the request proceeds exactly as it does today.
-   *            No resolve call, so no added ledger read and no added latency:
-   *            this mode answers "how often does this actually happen", which
-   *            nobody currently knows, and answers nothing else.
+   *            and logged, then the request proceeds. No resolve call, so no
+   *            added ledger read and no added latency: this mode answers "how
+   *            often does this actually happen", and nothing else.
    *   enforce  an unresolved mark is resolved, and stays 503 if it cannot be.
+   *
+   * input_contention and insufficient_balance tell the payer to pay again, so
+   * only enforce answers them, after tombstoning the bytes; off and observe
+   * answer execute_failed instead.
    */
   settleDispatchMark?: "off" | "observe" | "enforce" | undefined;
   /** How a repeat of a settled payment and an unknown outcome are answered
@@ -129,14 +137,21 @@ export interface SettleRouteServices extends ValidationServices {
    *  recomputed transaction hash. OPTIONAL: absent → a retry re-relays, which
    *  the ledger still refuses, so the cost is traffic rather than money. */
   inlineSettles?:
-    | Pick<
+    | (Pick<
         InlineSettleStore,
         "getRecord" | "recordDispatched" | "recordSettled" | "clearDispatched"
-      >
+      > &
+        Partial<Pick<InlineSettleStore, "recordRejected">>)
     | undefined;
   /** /settle operational guards. Absent → disabled (tests). */
   settleRateLimit?: SlidingWindowConfig;
   settleBreaker?: CircuitBreakerConfig;
+  /** Registry token ids by admin, for the metrics' instrument label. */
+  tokenInstruments?: Record<string, { id: string }> | undefined;
+  /** Budget for one /settle from its arrival, ms (config.settleDeadlineMs):
+   *  the relay's execute and completion wait end by then, so merchants with a
+   *  65 s budget always get an answer. Absent: no budget. */
+  settleDeadlineMs?: number | undefined;
   /** Per-payment traffic-burn attribution (M2/M3/M4). OPTIONAL: absent (or its
    *  inner store undefined) → attribution is skipped. Recorded keyed by the
    *  settlement updateId. */
@@ -195,6 +210,14 @@ export function selectActiveOpenRound<
   return pool[0]?.r;
 }
 
+/** Tombstones this process remembers beyond the store. */
+const BURIED_MAX = 10_000;
+
+/** The answers that tell the payer nothing moved and they may pay again: only
+ *  given once the bytes are dead (see bury). */
+type NothingMoved = "invalid_exact_canton_input_contention" | "invalid_exact_canton_insufficient_balance";
+
+
 export async function registerSettleRoute(
   app: FastifyInstance,
   svc: SettleRouteServices
@@ -202,12 +225,22 @@ export async function registerSettleRoute(
   const limiter = createSlidingWindowLimiter(svc.settleRateLimit);
   const breaker = createCircuitBreaker(svc.settleBreaker);
   const metrics = svc.metrics;
+  // The instrument label of the request being handled, for every outcome
+  // recorded on its way, the helpers below included.
+  const instrumentOf = new AsyncLocalStorage<string>();
+  const countSettle = (result: SettleResult): void =>
+    metrics?.recordSettle(result, instrumentOf.getStore());
+  // Tombstones written by this process, kept until their bytes have surely
+  // expired: they still hold when a later store read fails or reads as empty.
+  const buried = new Map<string, { errorReason: NothingMoved; until: number }>();
+  const buriedTtlMs = ((svc.inline?.maxExecuteBeforeSeconds ?? 600) + 60) * 1000;
   /** Rollout stage for the unknown-outcome guard; see SettleRouteServices. */
   const markMode = svc.settleDispatchMark ?? "off";
   /** How repeats and unknown outcomes are answered; see answerSettledRecord. */
   const answers = svc.settleAnswers ?? "spec";
   app.post(
     "/settle",
+    { bodyLimit: PAYMENT_BODY_LIMIT },
     async (req, reply): Promise<SettleResponse | { error: string }> => {
       // Observe the settle handler latency on EVERY return path (the histogram
       // covers the transfer-factory relay execute). endTimer is
@@ -215,9 +248,15 @@ export async function registerSettleRoute(
       // body in this closure scope (limiter/breaker/metrics/failed) while the
       // try/finally guarantees the timer is observed regardless of return path.
       const endTimer = metrics?.settleDuration.startTimer() ?? (() => {});
+      const instrument = settleInstrumentLabel(
+        req.body,
+        svc.inline?.tokenRegistries,
+        svc.tokenInstruments
+      );
       try {
-        return await (async (): Promise<SettleResponse | { error: string }> => {
+        return await instrumentOf.run(instrument, async (): Promise<SettleResponse | { error: string }> => {
       const nowMs = Date.now();
+      const settleBy = svc.settleDeadlineMs ? nowMs + svc.settleDeadlineMs : undefined;
       // Operational guards (settle pays GS traffic). Breaker first: when the
       // settle circuit is OPEN, refuse before doing any work.
       if (breaker.isOpen(nowMs)) {
@@ -229,7 +268,7 @@ export async function registerSettleRoute(
           "settle circuit breaker OPEN — refusing settle (facilitator traffic likely exhausted)"
         );
         metrics?.breakerOpenTotal.inc();
-        metrics?.recordSettle("breaker_open");
+        countSettle("breaker_open");
         return reply
           .code(503)
           .send({ error: "facilitator_traffic_unavailable" });
@@ -238,7 +277,7 @@ export async function registerSettleRoute(
       if (!shape.ok) {
         // Malformed body — a 400 shape reject, recorded under validation_failed.
         req.log.info({ reason: shape.error }, "settle rejected: malformed body");
-        metrics?.recordSettle("validation_failed");
+        countSettle("validation_failed");
         return reply.code(400).send({ error: shape.error });
       }
       const body = shape.body;
@@ -286,7 +325,7 @@ export async function registerSettleRoute(
           "settle rate-limited"
         );
         metrics?.recordRateLimited("settle");
-        metrics?.recordSettle("rate_limited");
+        countSettle("rate_limited");
         return reply.code(429).send({ error: "rate_limited" });
       }
 
@@ -319,7 +358,8 @@ export async function registerSettleRoute(
       ) {
         const claimed = claimedRepeatKey(body);
         const known = claimed ? await readRecord(claimed) : null;
-        if (claimed && known && (known.state === "settled" || markMode === "enforce")) {
+        if (known === "unreadable") return storeUnavailable(req, reply);
+        if (claimed && known && (known.state !== "dispatched" || markMode === "enforce")) {
           const repeat = await inlineRepeatOf(body, {
             facilitatorParty: svc.facilitatorParty,
             ...(svc.inline?.acceptedFeePayers?.length ? { acceptedFeePayers: svc.inline.acceptedFeePayers } : {}),
@@ -354,7 +394,7 @@ export async function registerSettleRoute(
         if (err instanceof ScanBudgetRefusedError) {
           req.log.warn({ reason: err.reason }, "settle: Rule 7 lookup shed by the Scan budget");
           metrics?.recordRateLimited("scan");
-          metrics?.recordSettle("scan_busy");
+          countSettle("scan_busy");
           return reply
             .code(503)
             .header("Retry-After", String(err.retryAfterSeconds))
@@ -457,6 +497,12 @@ export async function registerSettleRoute(
           );
         }
 
+        // Refused before any budget is charged or mark written; execute keeps
+        // the last check.
+        if (settleBy !== undefined && settleBy - Date.now() < SUBMIT_FLOOR_MS) {
+          return tooLate(req, reply, { payer: v.payer, merchant: v.merchant });
+        }
+
         // PER-PAYER VOLUME, charged here because here is the first place the
         // payer is a fact rather than a claim.
         //
@@ -488,7 +534,7 @@ export async function registerSettleRoute(
             "settle refused: inline per-payer volume cap"
           );
           metrics?.recordRateLimited("settle");
-          metrics?.recordSettle("rate_limited");
+          countSettle("rate_limited");
           return reply.code(429).send({ error: "rate_limited" });
         }
 
@@ -498,21 +544,23 @@ export async function registerSettleRoute(
         if (!limiter.allowKeys([], Date.now())) {
           req.log.warn({ payer: v.payer }, "settle refused: global traffic budget exhausted");
           metrics?.recordRateLimited("settle");
-          metrics?.recordSettle("rate_limited");
+          countSettle("rate_limited");
           return reply.code(429).send({ error: "rate_limited" });
         }
         // WRITE THE INTENT BEFORE THE SUBMISSION LEAVES.
         //
         // Everything past this line can commit on the ledger whether or not we
         // observe it: /execute is asynchronous, and the completion poll gives
-        // up after ~12s, which under load is shorter than sequencing. The row
+        // up at its deadline (CANTON_X402_COMPLETION_WAIT_MS). The row
         // written here is what lets the NEXT request know that a submission for
         // these bytes is already out there, instead of concluding "never seen"
         // and relaying again.
         //
         // Fail-open by design (see the store): if the write fails we proceed
         // unguarded rather than refuse an honest payment over a database blip.
-        const inlineSubmissionId = `x402-inline-${refKey ?? "unkeyed"}`;
+        // One id per relay attempt: a poll must never take an earlier relay's
+        // completion of the same bytes for its own.
+        const inlineSubmissionId = `x402-inline-${refKey ?? "unkeyed"}-${randomUUID()}`;
         // Captured BEFORE the mark is written, so the row can never point at a
         // window that starts after the submission it describes.
         //
@@ -552,7 +600,7 @@ export async function registerSettleRoute(
         ): Promise<SettleResponse | { error: string }> => {
           for (let i = 0; i < 12; i++) {
             await new Promise((r) => setTimeout(r, 500));
-            const sib = await store.getRecord(key);
+            const sib = await store.getRecord(key).catch(() => null);
             const settled = sib?.state === "settled" ? sib.updateId : null;
             if (settled) {
               req.log.info(
@@ -584,6 +632,7 @@ export async function registerSettleRoute(
             ...(inlineBegin !== undefined ? { beginExclusive: inlineBegin } : {}),
             ...(inlineParticipant !== undefined ? { participant: inlineParticipant } : {}),
           });
+          if (first === "unrecorded" && markMode === "enforce") return storeUnavailable(req, reply);
           markGuards = first !== "unrecorded";
           if (!first) {
             // A concurrent settle recorded these bytes between our read and
@@ -595,7 +644,7 @@ export async function registerSettleRoute(
             if (markMode === "enforce") {
               return answerFromSibling(svc.inlineSettles, idemKey, "no second submit");
             }
-            metrics?.recordSettle("outcome_unknown_observed");
+            countSettle("outcome_unknown_observed");
             req.log.warn(
               { payer: v.payer, merchant: v.merchant, idemKey },
               "/settle: [observe] a concurrent settle already dispatched this transaction — " +
@@ -628,8 +677,21 @@ export async function registerSettleRoute(
             ...(inlineBegin !== undefined ? { beginExclusive: inlineBegin } : {}),
             ...(inlineParticipant !== undefined ? { participant: inlineParticipant } : {}),
             instrumentAdmin: v.instrumentAdmin,
+            ...(settleBy !== undefined ? { deadline: settleBy } : {}),
           });
         } catch (e) {
+          // Not sent: too little of the settle deadline was left. Nothing is on
+          // its way, so this relay's mark goes and the same payment can return.
+          if ((e as { code?: unknown } | null)?.code === "NOT_SENT") {
+            if (idemKey && svc.inlineSettles) {
+              await svc.inlineSettles.clearDispatched(idemKey, inlineSubmissionId);
+            }
+            return tooLate(req, reply, { payer: v.payer, merchant: v.merchant });
+          }
+          const timedOut = isMediatorTimeoutError(e) && isFinalRejection(e);
+          // An unread completion says nothing about traffic, whatever its
+          // diagnostics say: never transient, never fed to the breaker.
+          const unknown = e instanceof SubmissionOutcomeUnknownError;
           // The participant is already executing this exact submission, because
           // an identical /settle is in flight beside us. That is Canton's own
           // dedup working — the reason a duplicate settle cannot double-spend —
@@ -669,35 +731,49 @@ export async function registerSettleRoute(
           // that promised to change nothing.
           //
           // So off and observe do not answer from here at all: they fall through
-          // to the classification below, which IS the pre-guard code. Identical
-          // by construction rather than by my reading of it.
+          // to the classification below, the pre-guard code but for two changes
+          // that only take a re-pay away: an unknown outcome is never transient,
+          // and a re-payable answer needs a tombstone.
           if (markMode !== "off" && markGuards && answerNeverArrived(e)) {
             if (markMode === "observe") {
               // Counted and named, then straight on. The breaker is NOT fed
               // here — the fall-through feeds it, and feeding it twice would
               // make one failure look like two to the traffic guard.
-              metrics?.recordSettle("outcome_unknown_observed");
+              countSettle("outcome_unknown_observed");
               req.log.warn(
-                { payer: v.payer, merchant: v.merchant, err: e },
+                { payer: v.payer, merchant: v.merchant, err: e, completionWait: completionWaitOf(e) },
                 "/settle: [observe] inline submit threw without proving nothing committed — " +
                   "enforce would answer 503 here; proceeding as today"
               );
             } else {
-              if (isTrafficError(e)) breaker.recordTrafficFailure(Date.now());
+              if (!unknown && isTrafficError(e)) breaker.recordTrafficFailure(Date.now());
               req.log.error(
-                { payer: v.payer, merchant: v.merchant, err: e },
+                { payer: v.payer, merchant: v.merchant, err: e, completionWait: completionWaitOf(e) },
                 "/settle: inline submit threw without proving nothing committed; outcome UNKNOWN"
               );
               return inconclusive(reply, { hash: idemKey ?? "", payer: v.payer });
             }
           }
-          const transient = isTrafficError(e);
+          const transient = !timedOut && !unknown && isTrafficError(e);
           // Feed the breaker. Without this the traffic-exhaustion protection
           // built for the legacy path could never open on the ONLY new money
           // path — it would watch an endpoint nobody uses.
           if (transient) breaker.recordTrafficFailure(Date.now());
+          if (timedOut) {
+            const reason = (await bury(idemKey, inlineSubmissionId, markGuards, "invalid_exact_canton_input_contention"))
+              ? "invalid_exact_canton_input_contention"
+              : "invalid_exact_canton_execute_failed";
+            warnMediatorTimeout(
+              req,
+              { payer: v.payer, merchant: v.merchant, submissionId: inlineSubmissionId },
+              (e as { completionStatus?: unknown } | null)?.completionStatus,
+              "seen in the completion",
+              reason
+            );
+            return failed(reason, undefined, "mediator_timeout");
+          }
           req.log.error(
-            { payer: v.payer, merchant: v.merchant, err: e },
+            { payer: v.payer, merchant: v.merchant, err: e, completionWait: completionWaitOf(e) },
             "/settle: inline relay failed"
           );
           // No recordSettle here: `failed()` is the single recorder, and it
@@ -712,12 +788,10 @@ export async function registerSettleRoute(
           // carried only half of it.
           const definite = transient ? null : definiteExecuteFailureCode(e);
           if (definite) {
-            // KNOWN outcome, and negative: the participant refused this and
-            // proved nothing committed. Drop the dispatch mark so an honest
-            // re-pay is not met with a permanent 503 — the mark must mean
-            // "we cannot tell", never "we once tried".
-            if (idemKey && svc.inlineSettles) {
-              await svc.inlineSettles.clearDispatched(idemKey);
+            // Only true while these bytes stay dead: a re-send could commit
+            // once the locks go or the funds arrive.
+            if (!(await bury(idemKey, inlineSubmissionId, markGuards, definite))) {
+              return failed("invalid_exact_canton_execute_failed");
             }
             if (definite === "invalid_exact_canton_input_contention") {
               req.log.info(
@@ -726,6 +800,13 @@ export async function registerSettleRoute(
               );
             }
             return failed(definite);
+          }
+          if (isFinalRejection(e) && idemKey && svc.inlineSettles) {
+            // KNOWN outcome, and negative: the participant refused this and
+            // proved nothing committed. Drop the dispatch mark so an honest
+            // re-pay is not met with a permanent 503 — the mark must mean
+            // "we cannot tell", never "we once tried". Only this relay's mark.
+            await svc.inlineSettles.clearDispatched(idemKey, inlineSubmissionId);
           }
           return failed(
             transient
@@ -742,7 +823,7 @@ export async function registerSettleRoute(
           // never will. Drop the dispatch mark so this hash is not answered 503
           // forever — the mark is for "we cannot tell", not for "it failed".
           if (idemKey && svc.inlineSettles) {
-            await svc.inlineSettles.clearDispatched(idemKey);
+            await svc.inlineSettles.clearDispatched(idemKey, inlineSubmissionId);
           }
           // The submit committed but the funds did not provably move. Reported
           // as a failed settle rather than a success with an updateId: a
@@ -851,7 +932,7 @@ export async function registerSettleRoute(
         }
 
         if (!firstAnswer) return answerSettledRecord(ex.updateId, v.payer);
-        metrics?.recordSettle("ok");
+        countSettle("ok");
         return {
           success: true,
           payer: v.payer,
@@ -862,7 +943,7 @@ export async function registerSettleRoute(
 
       // Defensive: unreachable once every method is handled above.
       return failed("unexpected_canton_ledger_error");
-        })();
+        });
       } finally {
         endTimer();
       }
@@ -913,18 +994,94 @@ export async function registerSettleRoute(
     return !isTrafficError(err);
   }
 
-  /** The idempotency record for `key`, as this mark mode lets it be read. */
-  async function readRecord(key: string) {
-    if (!svc.inlineSettles) return null;
-    return markMode === "off"
-      ? svc.inlineSettles.getRecord(key).then((r) =>
-          // With the mark off, a dispatched row from a previous enforce/observe
-          // run must read as "never seen", or turning the flag back off would
-          // not actually restore the old behaviour. Settled records still
-          // answer, as they always did.
-          r?.state === "settled" ? r : null
-        )
-      : svc.inlineSettles.getRecord(key);
+  /**
+   * One warn line per mediator timeout, carrying the completion status as the
+   * participant sent it (code, message, details), so the next one names the
+   * confirmer that stayed silent.
+   */
+  function warnMediatorTimeout(
+    req: FastifyRequest,
+    who: { payer: string; merchant: string; submissionId: string | undefined },
+    completion: unknown,
+    how: string,
+    errorReason: string
+  ): void {
+    req.log.warn(
+      {
+        ...who,
+        instrument: instrumentOf.getStore(),
+        errorReason,
+        completion,
+        unresponsiveParties: unresponsiveParties(completion),
+      },
+      `/settle: mediator timeout ${how}; nothing moved`
+    );
+  }
+
+  /** The idempotency record for `key`, as this mark mode lets it be read:
+   *  the store's, else this process's tombstone; "unreadable" when the store
+   *  failed with no tombstone here and the mark is enforced. */
+  async function readRecord(key: string): Promise<InlineSettleRecord | null | "unreadable"> {
+    const dead = buried.get(key);
+    const mirrored: InlineSettleRecord | null =
+      dead && dead.until > Date.now() ? { state: "rejected", errorReason: dead.errorReason } : null;
+    if (!svc.inlineSettles) return mirrored;
+    let r: InlineSettleRecord | null;
+    try {
+      r = await svc.inlineSettles.getRecord(key);
+    } catch {
+      // A tombstone may be behind the failure: enforced, nothing is relayed
+      // on that guess. Otherwise the store fails open, as it always did.
+      return mirrored ?? (markMode === "enforce" ? "unreadable" : null);
+    }
+    if (!r) return mirrored;
+    // With the mark off, a dispatched row from a previous enforce/observe run
+    // must read as "never seen", or turning the flag back off would not
+    // actually restore the old behaviour. Settled records still answer, as
+    // they always did, and so does a tombstone: its payer was told to pay
+    // again, so these bytes must never be relayed.
+    return markMode === "off" && r.state === "dispatched" ? null : r;
+  }
+
+  /**
+   * Make these bytes dead before telling the payer nothing moved: a tombstone
+   * answered with `errorReason` until the sweep, remembered by this process
+   * until the bytes have expired. False when it cannot be written (mark not
+   * enforced, no mark of this relay, or the store failed): the payer must then
+   * not be told that. A mark that is not enforced goes then, as the outcome is
+   * known; an enforced one stays, and its repeat is resolved from the ledger.
+   */
+  async function bury(
+    key: string | undefined,
+    submissionId: string,
+    guarded: boolean,
+    errorReason: NothingMoved
+  ): Promise<boolean> {
+    if (markMode !== "enforce") {
+      if (key && svc.inlineSettles) await svc.inlineSettles.clearDispatched(key, submissionId);
+      return false;
+    }
+    if (!guarded || !key || !svc.inlineSettles?.recordRejected) return false;
+    if (!(await svc.inlineSettles.recordRejected(key, submissionId, errorReason))) return false;
+    buried.set(key, { errorReason, until: Date.now() + buriedTtlMs });
+    while (buried.size > BURIED_MAX) buried.delete(buried.keys().next().value!);
+    return true;
+  }
+
+  /** 503 with nothing relayed: the record of these bytes cannot be read or written. */
+  function storeUnavailable(req: FastifyRequest, reply: FastifyReply): { error: string } {
+    req.log.error("settle refused: the settle record store failed; nothing relayed");
+    countSettle("store_unavailable");
+    void reply.code(503).header("Retry-After", "3");
+    return { error: "settle_store_unavailable" };
+  }
+
+  /** 503 with nothing relayed: too little of the settle deadline is left. */
+  function tooLate(req: FastifyRequest, reply: FastifyReply, who: object): { error: string } {
+    req.log.warn(who, "settle refused: too little of the settle deadline left to relay; nothing submitted");
+    countSettle("settle_deadline");
+    void reply.code(503).header("Retry-After", "1");
+    return { error: "settle_deadline" };
   }
 
   /**
@@ -946,6 +1103,7 @@ export async function registerSettleRoute(
     who: { payer: string; merchant: string; instrumentAdmin: string }
   ): Promise<SettleResponse | { error: string } | null> {
     const record = await readRecord(idemKey);
+    if (record === "unreadable") return storeUnavailable(req, reply);
     if (record?.state === "settled") {
       req.log.info(
         { payer: who.payer, merchant: who.merchant, updateId: record.updateId, answers },
@@ -953,10 +1111,24 @@ export async function registerSettleRoute(
       );
       return answerSettledRecord(record.updateId, who.payer);
     }
+    if (record?.state === "rejected") {
+      req.log.info(
+        { payer: who.payer, merchant: who.merchant, errorReason: record.errorReason },
+        "/settle: repeat of a payment refused for good, answered from its record; not relayed"
+      );
+      return failed(
+        record.errorReason === "invalid_exact_canton_insufficient_balance"
+          ? "invalid_exact_canton_insufficient_balance"
+          : record.errorReason === "invalid_exact_canton_input_contention"
+            ? "invalid_exact_canton_input_contention"
+            : "invalid_exact_canton_execute_failed",
+        who.payer
+      );
+    }
     if (record?.state === "dispatched" && markMode === "observe") {
       // Measurement only. Counted and named, then straight on to the normal
       // path — the caller sees exactly what it sees today.
-      metrics?.recordSettle("outcome_unknown_observed");
+      countSettle("outcome_unknown_observed");
       req.log.warn(
         { payer: who.payer, merchant: who.merchant, idemKey },
         "/settle: [observe] this transaction was already dispatched with no recorded " +
@@ -997,17 +1169,34 @@ export async function registerSettleRoute(
         svc.noteServedMerchant?.(who.merchant);
         const first = (await svc.inlineSettles?.recordSettled(idemKey, resolved.updateId)) ?? true;
         if (!first) return answerSettledRecord(resolved.updateId, who.payer);
-        metrics?.recordSettle("ok");
+        countSettle("ok");
         return { success: true, payer: who.payer, transaction: resolved.updateId, network: svc.network };
       }
-      if (resolved.state === "rejected") {
-        // The participant refused it: nothing moved, and the payer is free to
-        // try again. Clear the mark so they can.
+      if (resolved.state === "rejected" && record.submissionId !== undefined) {
+        const submissionId = record.submissionId;
+        if (isMediatorTimeoutError(resolved.message) && isFinalRejection(resolved.message)) {
+          // As on the live path: a tombstone, or no "nothing moved" answer.
+          const reason = (await bury(idemKey, submissionId, true, "invalid_exact_canton_input_contention"))
+            ? "invalid_exact_canton_input_contention"
+            : "invalid_exact_canton_execute_failed";
+          warnMediatorTimeout(
+            req,
+            { payer: who.payer, merchant: who.merchant, submissionId },
+            resolved.status,
+            "found on a retry",
+            reason
+          );
+          return failed(reason, who.payer, "mediator_timeout");
+        }
         req.log.info(
           { payer: who.payer, merchant: who.merchant, reason: resolved.message },
           "/settle: resolved a previously unknown inline outcome — the participant had rejected it; nothing moved"
         );
-        await svc.inlineSettles?.clearDispatched(idemKey);
+        // A duplicate says an earlier submission of these bytes committed:
+        // the mark stays, and so does the answer.
+        if (isFinalRejection(resolved.message)) {
+          await svc.inlineSettles?.clearDispatched(idemKey, submissionId);
+        }
         return failed("invalid_exact_canton_execute_failed", who.payer);
       }
       // WE ALREADY HANDED THIS TO THE PARTICIPANT AND NEVER SAW THE ANSWER.
@@ -1039,10 +1228,10 @@ export async function registerSettleRoute(
    */
   function answerSettledRecord(updateId: string, payer: string): SettleResponse {
     if (answers === "legacy") {
-      metrics?.recordSettle("ok");
+      countSettle("ok");
       return { success: true, payer, transaction: updateId, network: svc.network };
     }
-    metrics?.recordSettle("already_settled");
+    countSettle("already_settled");
     return {
       success: false,
       errorReason: "invalid_exact_canton_payment_already_settled",
@@ -1086,7 +1275,7 @@ export async function registerSettleRoute(
     // 0.2.9 / next 0.2.8 answer any non-2xx settle "do NOT pay again", where
     // they would turn a 200 refusal into a 402.
     if (answers === "spec" && markMode === "enforce") {
-      metrics?.recordSettle("outcome_unknown");
+      countSettle("outcome_unknown");
       void reply.code(503).header("Retry-After", "3");
       return {
         success: false,
@@ -1119,10 +1308,10 @@ export async function registerSettleRoute(
     }
     if (markMode === "observe") {
       // Counted, then answered exactly as `off` answers it.
-      metrics?.recordSettle("outcome_unknown_observed");
+      countSettle("outcome_unknown_observed");
       return failed("unexpected_canton_ledger_error");
     }
-    metrics?.recordSettle("outcome_unknown");
+    countSettle("outcome_unknown");
     void reply.code(503).header("Retry-After", "3");
     return { error: "settle_outcome_unknown" };
   }
@@ -1133,13 +1322,14 @@ export async function registerSettleRoute(
         ? R
         : never
       : never,
-    payer?: string
+    payer?: string,
+    result: SettleResult = classifySettleFailure(reason)
   ): SettleResponse {
     // Single recorder for every `failed()` return so settle_total{result} is
     // attributed without sprinkling .inc() across the handler. The breaker /
     // rate-limit / malformed-body refusals return via reply.send() (not
     // failed()) and are counted at their own sites, so there is no double-count.
-    metrics?.recordSettle(classifySettleFailure(reason));
+    countSettle(result);
     // `network` is required in a SettlementResponse: the official clients reject
     // a refusal without it as malformed, and the reason never reached the payer.
     return {
@@ -1203,4 +1393,24 @@ export function classifySettleFailure(reason: string): SettleResult {
     return "ledger_error";
   }
   return "validation_failed";
+}
+
+/**
+ * The settle metrics' instrument label, read from the request before it is
+ * validated, so it comes from configuration and never from the caller: a
+ * configured registry token's id, "Amulet", or "other".
+ */
+export function settleInstrumentLabel(
+  body: unknown,
+  tokenRegistries: Record<string, string> = {},
+  tokenInstruments: Record<string, { id: string }> = {}
+): string {
+  const instrumentId = (
+    body as { paymentRequirements?: { extra?: { instrumentId?: { admin?: unknown; id?: unknown } } } } | null
+  )?.paymentRequirements?.extra?.instrumentId;
+  const admin = instrumentId?.admin;
+  if (typeof admin === "string" && Object.hasOwn(tokenRegistries, admin) && tokenRegistries[admin]) {
+    return (Object.hasOwn(tokenInstruments, admin) && tokenInstruments[admin]?.id) || admin.split("::")[0]!;
+  }
+  return instrumentId?.id === "Amulet" ? "Amulet" : "other";
 }

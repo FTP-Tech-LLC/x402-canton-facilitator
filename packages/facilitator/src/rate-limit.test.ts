@@ -127,6 +127,17 @@ describe("createSlidingWindowLimiter — allowKeys (multi-key: payer AND IP)", (
     expect(l.allowKeys(["payer:b", "ip:2"], 30)).toBe(true);
   });
 
+  it("a refused attempt leaves no bucket behind for the keys before the one that refused", () => {
+    // The party key comes first: refused on the IP key, a fresh party must not
+    // stay in the Map until the next sweep.
+    const l = createSlidingWindowLimiter({ maxPerPayer: 60, maxGlobal: 0, windowMs: 60_000 });
+    expect(l.allowKeys(["party:0", { key: "ip:1", max: 1 }], 10)).toBe(true);
+    for (let i = 1; i <= 100; i++) {
+      expect(l.allowKeys([`party:${i}`, { key: "ip:1", max: 1 }], 10 + i)).toBe(false);
+    }
+    expect(l._size()).toBe(2);
+  });
+
   it("de-duplicates repeated keys so one logical key is not counted twice", () => {
     const l = createSlidingWindowLimiter({ maxPerPayer: 2, maxGlobal: 0, windowMs: 1000 });
     // Passing the same key twice in one call must consume only ONE slot.

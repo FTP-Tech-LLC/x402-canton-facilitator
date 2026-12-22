@@ -228,6 +228,16 @@ Any bad deploy rolls back by reverting the image tag in `.env` and
 re-running `docker compose up -d`. Keep the last known-good tag and
 `.env` for exactly this.
 
+An image older than the settle tombstones (the `rejected` column of
+`inline_settles`) can relay again bytes whose payer was told nothing
+moved. To roll back below it: (1) stop the facilitator, or set
+`CANTON_X402_TF_ENABLED=false` so `/settle` refuses before relaying;
+(2) run `SELECT count(*) FROM inline_settles WHERE rejected IS NOT NULL
+AND settled_at > now() - interval '<max_execute_before+60> seconds'`,
+where max_execute_before is `CANTON_X402_TF_MAX_EXECUTE_BEFORE_S`;
+(3) start the old image only when it returns 0, at the latest
+max_execute_before + 60 s after step 1.
+
 ---
 
 ## 5. Monitoring
@@ -239,8 +249,10 @@ re-running `docker compose up -d`. Keep the last known-good tag and
   dependency-health signal.
 - **GS traffic-budget monitor**: set `CANTON_FACILITATOR_MEMBER_ID` to
   enable a 60-second poller that tracks the facilitator's own
-  Global-Synchronizer traffic consumption. Alert before the budget runs
-  low, because a depleted budget silently stalls settles.
+  Global-Synchronizer traffic consumption. It warns in the log while less
+  than `CANTON_X402_TRAFFIC_WARN_REMAINING_MB` (default 0.5) of purchased
+  traffic is left. Alert before the budget runs low, because a depleted
+  budget silently stalls settles.
 - **Logs**: pino JSON with a custom error serializer that surfaces
   Canton error fields. Rotate with the json-file driver (10 MB x 5 per
   service in the production compose).

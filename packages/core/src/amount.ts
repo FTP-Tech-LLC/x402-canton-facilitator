@@ -21,6 +21,9 @@
 /** Daml Decimal scale for Canton Coin / Amulet — 10 fractional digits. */
 export const CC_ATOMIC_SCALE = 10;
 
+/** Digits a Daml Numeric 10 holds; a longer amount is refused before BigInt, whose cost grows with its length. */
+export const MAX_AMOUNT_DIGITS = 38;
+
 const SCALE_FACTOR = 10n ** BigInt(CC_ATOMIC_SCALE);
 
 /**
@@ -43,6 +46,9 @@ export function decimalToAtomicCC(dec: string): string {
   }
   const whole = m[1] ?? "0";
   const fracRaw = m[2] ?? "";
+  if (whole.length + fracRaw.length > MAX_AMOUNT_DIGITS) {
+    throw new Error(`CC decimal amount has more than ${MAX_AMOUNT_DIGITS} digits`);
+  }
   // Reject any significant digit past the scale (lossy). Trailing zeros that
   // exceed the scale are NOT significant, so trim them before the length check.
   const fracTrimmed = fracRaw.replace(/0+$/, "");
@@ -70,6 +76,9 @@ export function decimalToAtomicCC(dec: string): string {
 export function atomicToDecimalCC(atomic: string): string {
   if (typeof atomic !== "string" || !/^\d+$/.test(atomic.trim())) {
     throw new Error(`invalid CC atomic amount: ${JSON.stringify(atomic)}`);
+  }
+  if (atomic.trim().length > MAX_AMOUNT_DIGITS) {
+    throw new Error(`CC atomic amount has more than ${MAX_AMOUNT_DIGITS} digits`);
   }
   const v = BigInt(atomic.trim());
   const whole = v / SCALE_FACTOR;

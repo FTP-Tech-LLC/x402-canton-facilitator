@@ -65,13 +65,13 @@ docker compose up -d
 
 With the production compose, put the `.env`, including `POSTGRES_PASSWORD`, in `packages/facilitator/` and run `docker compose -f packages/facilitator/docker-compose.production.yml up -d --build`. Without Docker, run `pnpm install --frozen-lockfile && pnpm build`, then `node packages/facilitator/dist/server.js` with the same environment.
 
-The `ops/` composes set `stop_grace_period: 70s`; set it in the production compose too. A `/settle` can wait about a minute on the ledger, and a shorter stop can cut a payment off midway.
+The composes set `stop_grace_period: 80s`. A `/settle` can take up to its deadline (`CANTON_X402_SETTLE_DEADLINE_MS`, 55 s by default, at most 60 s) and shutdown drains 10 s past it, so a shorter stop can cut a payment off midway.
 
 ## Reverse proxy
 
 The container serves plain HTTP on port 4022. Terminate TLS in front of it; the `ops/mainnet-standalone` Caddyfile does.
 
-- Public: `/verify`, `/settle`, `/supported`, `/discovery/resources`, `/health`, `/v1/merchants/:party/preapproval-status`, and `/v1/wallet/*` when the relay is on.
+- Public: `/verify`, `/settle`, `/supported`, `/discovery/resources`, `/discovery/search`, `/health`, `/v1/merchants/:party/preapproval-status`, and `/v1/wallet/*` when the relay is on.
 - Private: `/metrics` and `/ready`.
 - Accept request headers of at least 16 KiB: a payment header is about 8 to 10 KiB.
 - Rate limits key on the client IP. Set `CANTON_X402_TRUST_PROXY` to match the proxy, `uniquelocal` when it reaches the container over Docker networking.

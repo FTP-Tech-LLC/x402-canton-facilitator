@@ -47,6 +47,7 @@ const OPTIONAL = [
   "CANTON_X402_MARKER_ENABLED",
   "CANTON_X402_MARKER_BENEFICIARY",
   "CANTON_FACILITATOR_MEMBER_ID",
+  "CANTON_X402_TRAFFIC_WARN_REMAINING_MB",
   "CANTON_X402_ACCEPTED_FEE_PAYERS",
   "CANTON_SECONDARY_PARTICIPANT_URL",
   "CANTON_SECONDARY_USER_ID",
@@ -67,6 +68,9 @@ const OPTIONAL = [
   "CANTON_SECONDARY_GRANT_PARTY_RIGHTS",
   "CANTON_X402_SETTLE_ANSWERS",
   "CANTON_X402_SETTLE_DISPATCH_MARK",
+  "CANTON_X402_COMPLETION_WAIT_MS",
+  "CANTON_X402_SETTLE_DEADLINE_MS",
+  "CANTON_X402_TF_MAX_EXECUTE_BEFORE_S",
   "CANTON_X402_WALLET_SUBMIT_RATE_MAX_ANONYMOUS",
   "CANTON_X402_WALLET_SUBMIT_RATE_MAX_PER_TRUSTED_KEY",
 ] as const;
@@ -116,6 +120,47 @@ describe("loadConfig", () => {
     expect(() => loadConfig()).toThrow(/CANTON_FACILITATOR_MEMBER_ID/);
     process.env.CANTON_FACILITATOR_MEMBER_ID = "PAR::ftp-validator-2::1220da86";
     expect(loadConfig().facilitatorMemberId).toBe("PAR::ftp-validator-2::1220da86");
+  });
+
+  it("the traffic warning floor is CANTON_X402_TRAFFIC_WARN_REMAINING_MB in bytes, default 0.5 MB", () => {
+    minimal();
+    expect(loadConfig().trafficWarnRemainingBytes).toBe(500_000);
+    process.env.CANTON_X402_TRAFFIC_WARN_REMAINING_MB = "12.5";
+    expect(loadConfig().trafficWarnRemainingBytes).toBe(12_500_000);
+    for (const fallback of ["", " ", "-1", "abc"]) {
+      process.env.CANTON_X402_TRAFFIC_WARN_REMAINING_MB = fallback;
+      expect(loadConfig().trafficWarnRemainingBytes, fallback).toBe(500_000);
+    }
+  });
+
+  it("the completion wait and the settle deadline have defaults, and a value out of range stops the start", () => {
+    minimal();
+    expect(loadConfig()).toMatchObject({ completionWaitMs: 40000, settleDeadlineMs: 55000 });
+    process.env.CANTON_X402_COMPLETION_WAIT_MS = "31000";
+    process.env.CANTON_X402_SETTLE_DEADLINE_MS = "60000";
+    expect(loadConfig()).toMatchObject({ completionWaitMs: 31000, settleDeadlineMs: 60000 });
+    process.env.CANTON_X402_COMPLETION_WAIT_MS = " ";
+    expect(loadConfig().completionWaitMs).toBe(40000);
+    for (const bad of ["30999", "45001", "40000.5", "abc", "-1"]) {
+      process.env.CANTON_X402_COMPLETION_WAIT_MS = bad;
+      expect(() => loadConfig(), bad).toThrow(/CANTON_X402_COMPLETION_WAIT_MS must be an integer from 31000 to 45000/);
+    }
+    process.env.CANTON_X402_COMPLETION_WAIT_MS = "";
+    for (const bad of ["30000", "60001", "x"]) {
+      process.env.CANTON_X402_SETTLE_DEADLINE_MS = bad;
+      expect(() => loadConfig(), bad).toThrow(/CANTON_X402_SETTLE_DEADLINE_MS must be an integer from 31000 to 60000/);
+    }
+  });
+
+  it("the executeBefore ceiling stays within the 24 h a tombstone is kept", () => {
+    minimal();
+    expect(loadConfig().tfMaxExecuteBeforeSeconds).toBe(600);
+    process.env.CANTON_X402_TF_MAX_EXECUTE_BEFORE_S = "3600";
+    expect(loadConfig().tfMaxExecuteBeforeSeconds).toBe(3600);
+    process.env.CANTON_X402_TF_MAX_EXECUTE_BEFORE_S = "3601";
+    expect(() => loadConfig()).toThrow(/CANTON_X402_TF_MAX_EXECUTE_BEFORE_S must be at most 3600/);
+    process.env.CANTON_X402_TF_MAX_EXECUTE_BEFORE_S = "abc";
+    expect(loadConfig().tfMaxExecuteBeforeSeconds).toBe(600);
   });
 
   it("settle answers: spec by default with the mark enforced; legacy keeps the mark off", () => {

@@ -27,11 +27,11 @@
  * exactly the two shapes the scheme tells us to reject, and it would accept
  * both without a word. So we parse the 10-byte header ourselves, inflate only
  * the raw deflate body, and verify the member's own CRC32/ISIZE trailer. Any
- * appended byte or differing second member lands inside the range we inflate,
- * which makes the trailer disagree — rejected by construction. The one case a
- * trailer cannot catch is a member concatenated with an identical copy of
- * itself (its trailer agrees by definition); that one is caught by scanning
- * for the seam, see below.
+ * appended byte or second member lands inside the range we inflate, and the
+ * deflate stream must end exactly where that range does — rejected by
+ * construction, whatever the trailer says. A member concatenated with an
+ * identical copy of itself (its trailer agrees by definition) is also caught
+ * by scanning for the seam, see below.
  *
  * There is exactly ONE decompression here, under exactly one bound. An earlier
  * draft cross-checked the result against a second, full gunzip decode; mutation
@@ -133,11 +133,17 @@ export function decodeInlinePayload(
   const trailer = buf.subarray(buf.length - GZIP_TRAILER_BYTES);
 
   let out: Buffer;
+  let consumed: number;
   try {
     // maxOutputLength makes the inflater stop AT the bound and throw, instead
     // of growing to fit — this is the decompression-bomb defence. The declared
     // ISIZE is not consulted here at all.
-    out = inflateRawSync(body, { maxOutputLength: maxDecompressed });
+    const inflated = inflateRawSync(body, { maxOutputLength: maxDecompressed, info: true }) as unknown as {
+      buffer: Buffer;
+      engine: { bytesWritten: number };
+    };
+    out = inflated.buffer;
+    consumed = inflated.engine.bytesWritten;
   } catch (err) {
     // Classify on the error CODE, not its message: hitting maxOutputLength
     // raises ERR_BUFFER_TOO_LARGE with the text "Cannot create a Buffer larger
@@ -149,10 +155,12 @@ export function decodeInlinePayload(
         : "not a single well-formed gzip member"
     );
   }
+  // The inflater stops at the end of the deflate stream and ignores the rest.
+  if (consumed !== body.length) {
+    throw new InlineCodecError("bytes follow the deflate stream");
+  }
 
-  // Verify the member's own trailer against what we actually produced. This is
-  // what makes concatenated members and trailing bytes fail: their extra bytes
-  // were inflated as part of the body, so the CRC and length cannot agree.
+  // Verify the member's own trailer against what we actually produced.
   const expectedCrc = trailer.readUInt32LE(0);
   const expectedSize = trailer.readUInt32LE(4);
   if (out.length !== expectedSize) {

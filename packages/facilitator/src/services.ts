@@ -87,6 +87,10 @@ export interface Services {
   /** Inline-carriage settle idempotency. Always constructed; degrades to an
    *  in-memory map when no database is configured. */
   inlineSettles: InlineSettleStore;
+  /** A party's published signing keys (DER SPKI), the payer proof's lookup:
+   *  the relay binds a transfer's signature to the hash it computed. */
+  signerKeys?: ((party: string) => Promise<Buffer[]>) | undefined;
+  rememberSignerKeys?: ((party: string, keys: Buffer[]) => void) | undefined;
   /** Facilitator-as-provider preapproval (instant CC settle, Phase 2). */
   preapproval: PreapprovalService;
   /** Same PreapprovalService instance-shape, consumed by registerWalletRoutes
@@ -231,6 +235,11 @@ export interface Services {
   /** /settle operational guards (sliding-window rate limit + traffic breaker). */
   settleRateLimit?: SlidingWindowConfig;
   settleBreaker?: CircuitBreakerConfig;
+  /** Registry token ids, the instrument label of the settle metrics
+   *  (config.tokenInstruments). */
+  tokenInstruments?: Record<string, { id: string; symbol?: string }>;
+  /** Budget for one /settle (config.settleDeadlineMs). */
+  settleDeadlineMs?: number;
   /** /verify rate limit (separate limiter instance, keyed by client IP): the
    *  cap on VALID outcomes per caller and the window of every /verify budget. */
   verifyRateLimit?: SlidingWindowConfig;
@@ -360,6 +369,7 @@ export function buildServices(config: FacilitatorConfig): Services {
     // client-side x402 flow feel broken (the caller already has a
     // maxTimeoutSeconds budget from the PaymentRequirements).
     timeoutMs: 45_000,
+    completionWaitMs: config.completionWaitMs,
   });
 
   // A second participant during party replication: same client shape, its own
@@ -380,7 +390,13 @@ export function buildServices(config: FacilitatorConfig): Services {
         });
   const secondaryClient =
     sp && secondaryToken !== undefined
-      ? new CantonClient({ participantUrl: sp.url, token: secondaryToken, packageName: "canton-x402", timeoutMs: 45_000 })
+      ? new CantonClient({
+          participantUrl: sp.url,
+          token: secondaryToken,
+          packageName: "canton-x402",
+          timeoutMs: 45_000,
+          completionWaitMs: config.completionWaitMs,
+        })
       : undefined;
   // Co-validating hosts: their proxies take only POST /v2/parties/external/allocate.
   // They get the co-validation OIDC client only: our own participant's token is
@@ -697,6 +713,8 @@ export function buildServices(config: FacilitatorConfig): Services {
       ...(config.dbUrl !== undefined ? { dbUrl: config.dbUrl } : {}),
       ...(dbExecutor ? { executor: dbExecutor } : {}),
     }),
+    ...(payerKeyLookup ? { signerKeys: payerKeyLookup } : {}),
+    ...(lastKnownKeys ? { rememberSignerKeys: (party: string, keys: Buffer[]) => lastKnownKeys.remember(party, keys) } : {}),
     preapproval: new PreapprovalService({
       client,
       scan,
@@ -958,6 +976,8 @@ export function buildServices(config: FacilitatorConfig): Services {
       failureRate: config.settleBreakerFailureRate,
       minSamples: config.settleBreakerMinSamples,
     },
+    tokenInstruments: config.tokenInstruments,
+    settleDeadlineMs: config.settleDeadlineMs,
     verifyRateLimit: {
       // Per-IP cap only; maxGlobal 0 so one IP can never deny /verify to all.
       maxPerPayer: config.verifyRateMaxPerIp,

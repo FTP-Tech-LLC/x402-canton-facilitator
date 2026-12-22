@@ -15,7 +15,7 @@ Canton Coin works out of the box. A CIP-56 registry token needs `CANTON_X402_TOK
 
 ## What's in here
 
-- Fastify server: `/verify`, `/settle`, `/supported`, `/discovery/resources`, `/health`, `/ready`, `/metrics`.
+- Fastify server: `/verify`, `/settle`, `/supported`, `/discovery/resources`, `/discovery/search`, `/health`, `/ready`, `/metrics`.
 - The agent-wallet relay, `/v1/wallet/*`, off unless `CANTON_X402_ENABLE_AGENT_WALLET=true`. It onboards wallets and prepares their transactions. It never signs. Per-party reads carry an `X-Canton-Read-Proof` signature; `CANTON_X402_WALLET_READ_PROOF` (`off`, `observe` by default, `enforce`) sets whether a missing or bad proof is only counted or refused.
 - `GET /v1/merchants/:party/preapproval-status`: a public check that a merchant can be paid.
 - Optional workers: traffic attribution per payment, and app-reward markers (`CANTON_X402_MARKER_ENABLED=true`), one `FeaturedAppActivityMarker` per mining round weighted by the participant's traffic.

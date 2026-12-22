@@ -23,6 +23,7 @@
 import {
   Registry,
   Counter,
+  Gauge,
   Histogram,
   collectDefaultMetrics,
   type Counter as CounterT,
@@ -57,7 +58,16 @@ export type SettleResult =
   | "outcome_unknown_observed"
   /** Answered 503: the shared Scan budget shed the Rule 7 lookup of a merchant
    *  we do not serve yet (scan-budget.ts). Not a rate limit on the caller. */
-  | "scan_busy";
+  | "scan_busy"
+  /** The relay's own completion: MEDIATOR_SAYS_TX_TIMED_OUT. Counted once,
+   *  whatever the answer. */
+  | "mediator_timeout"
+  /** Answered 503, nothing submitted: too little of the settle deadline was
+   *  left to relay. */
+  | "settle_deadline"
+  /** Answered 503, nothing relayed: the settle record store could not be
+   *  read with the mark enforced. */
+  | "store_unavailable";
 
 /** What a 429 (or a shed) was refused by, labelled on
  *  `ratelimit_rejected_total{scope=...}`: the two public endpoints, the relay's
@@ -123,8 +133,10 @@ export type RelayErrorKind = "server" | "client";
 export interface FacilitatorMetrics {
   /** The registry to serialize on GET /metrics. */
   registry: Registry;
-  /** settle_total{result} — every /settle outcome, one of {@link SettleResult}. */
-  settleTotal: CounterT<"result">;
+  /** settle_total{result,instrument} — every /settle outcome, one of
+   *  {@link SettleResult}; instrument is "Amulet", a configured registry
+   *  token's id, or "other". */
+  settleTotal: CounterT<"result" | "instrument">;
   /** breaker_open_total — count of /settle calls REFUSED because the traffic
    *  circuit breaker was OPEN (page-worthy: facilitator traffic likely
    *  exhausted). */
@@ -153,8 +165,12 @@ export interface FacilitatorMetrics {
    *  unverifiable; reason, for unverifiable only: budget | breaker | backoff |
    *  error (none otherwise). Not counted in mode off or for trusted keys. */
   walletReadProofTotal: CounterT<"result" | "reason">;
-  /** Convenience: record one settle outcome (increments settle_total{result}). */
-  recordSettle(result: SettleResult): void;
+  /** Convenience: record one settle outcome (increments settle_total{result,instrument}). */
+  recordSettle(result: SettleResult, instrument?: string): void;
+  /** open_dispatch_marks: inline settles dispatched over 2 minutes ago with no
+   *  recorded outcome, and the time of this refresh. Set by a periodic
+   *  refresh (server.ts). */
+  setOpenDispatchMarks(count: number): void;
   /** Convenience: record a 429 rejection for `scope`. */
   recordRateLimited(scope: RateLimitScope): void;
   /** Convenience: record one v1 Send GS-traffic outcome (avoided OR incurred
@@ -209,8 +225,20 @@ export function createMetrics(opts?: {
 
   const settleTotal = new Counter({
     name: "x402_facilitator_settle_total",
-    help: "Total /settle outcomes by result",
-    labelNames: ["result"] as const,
+    help: "Total /settle outcomes by result and instrument (Amulet, a configured registry token id, or other)",
+    labelNames: ["result", "instrument"] as const,
+    registers: [registry],
+  });
+
+  const openDispatchMarks = new Gauge({
+    name: "x402_facilitator_open_dispatch_marks",
+    help: "Inline settles dispatched more than 2 minutes ago whose outcome was never recorded (no update_id), refreshed every 60 s; read with open_dispatch_marks_refreshed_seconds",
+    registers: [registry],
+  });
+
+  const openDispatchMarksRefreshed = new Gauge({
+    name: "x402_facilitator_open_dispatch_marks_refreshed_seconds",
+    help: "Unix time of the last successful open_dispatch_marks refresh; 0 until the first one",
     registers: [registry],
   });
 
@@ -297,8 +325,12 @@ export function createMetrics(opts?: {
     inlineHashRecomputeFailedTotal,
     relayErrorTotal,
     walletReadProofTotal,
-    recordSettle(result: SettleResult): void {
-      settleTotal.inc({ result });
+    recordSettle(result: SettleResult, instrument = "other"): void {
+      settleTotal.inc({ result, instrument });
+    },
+    setOpenDispatchMarks(count: number): void {
+      openDispatchMarks.set(count);
+      openDispatchMarksRefreshed.set(Date.now() / 1000);
     },
     recordRateLimited(scope: RateLimitScope): void {
       rateLimitRejectedTotal.inc({ scope });

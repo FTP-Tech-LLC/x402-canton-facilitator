@@ -325,17 +325,36 @@ describe("validate-body cross-field checks (network / scheme / extra.assetTransf
 // ---------------------------------------------------------------------------
 
 describe("validate-body amount string edge cases", () => {
-  it("accepts a very long amount string — body validator only type-checks, not length-checks", () => {
-    // The validator checks `typeof req.amount !== "string"` but imposes
-    // no length constraint. A 1000-char string passes validation here;
-    // downstream semantic validation would reject it at settlement time.
+  it("refuses an amount longer than a ledger amount, before anything converts it", () => {
     const body = {
       ...VALID,
       paymentRequirements: {
         ...VALID.paymentRequirements,
-        amount: "9".repeat(1000),
+        amount: "9".repeat(39),
       },
     };
+    expect(validateFacilitatorRequestShape(body)).toEqual({
+      ok: false,
+      error: "paymentRequirements.amount must be at most 38 digits",
+    });
+    body.paymentRequirements.amount = "9".repeat(38);
+    expect(validateFacilitatorRequestShape(body).ok).toBe(true);
+  });
+
+  it("holds a legacy submissionRef payload to the same amount bound", () => {
+    const body = {
+      ...VALID,
+      paymentPayload: {
+        ...VALID.paymentPayload,
+        payload: { assetTransferMethod: "transfer-factory", submissionRef: "x" },
+      },
+      paymentRequirements: { ...VALID.paymentRequirements, amount: "9".repeat(39) },
+    };
+    expect(validateFacilitatorRequestShape(body)).toEqual({
+      ok: false,
+      error: "paymentRequirements.amount must be at most 38 digits",
+    });
+    body.paymentRequirements.amount = "9".repeat(38);
     expect(validateFacilitatorRequestShape(body).ok).toBe(true);
   });
 

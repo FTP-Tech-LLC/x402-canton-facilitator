@@ -1,7 +1,7 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import type { VerifyResponse } from "@ftptech/x402-canton-core";
 import { runValidation, clientIp, type ValidationServices } from "./common.js";
-import { validateFacilitatorRequestShape } from "./validate-body.js";
+import { PAYMENT_BODY_LIMIT, validateFacilitatorRequestShape } from "./validate-body.js";
 import { budgetPayer, decodeInlineClaim, isInlineCarriage, type InlineClaim } from "./inline-transfer.js";
 import { settlePaymentRateKey } from "./settle.js";
 import {
@@ -127,6 +127,7 @@ export async function registerVerifyRoute(
 
   app.post(
     "/verify",
+    { bodyLimit: PAYMENT_BODY_LIMIT },
     async (req, reply): Promise<VerifyResponse | { error: string }> => {
       const shape = validateFacilitatorRequestShape(req.body);
       if (!shape.ok) {

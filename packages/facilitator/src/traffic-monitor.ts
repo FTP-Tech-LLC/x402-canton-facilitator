@@ -10,8 +10,11 @@
  *
  * This module polls `ScanClient.getTrafficStatus` on a background interval
  * (~60s, `.unref()` so it never keeps the process alive — same pattern as the
- * attribution retry worker) and logs total_consumed/total_limit at INFO, raising
- * a WARN once consumption crosses a high-water mark (default 80%).
+ * attribution retry worker). It WARNs while the purchased traffic left
+ * (total_limit - total_consumed) is below CANTON_X402_TRAFFIC_WARN_REMAINING_MB
+ * and otherwise logs the numbers at INFO every 10th poll. The consumed/limit
+ * ratio is no signal: the validator buys traffic as it is used, so it stays
+ * near 100%.
  *
  * getTrafficStatus needs the participant MEMBER id (e.g.
  * `PAR::ftp-validator-1::1220abc`), which the facilitator does not otherwise
@@ -34,23 +37,27 @@ export interface TrafficMonitorDeps {
     warn: (obj: object, msg: string) => void;
     error: (obj: object, msg: string) => void;
   };
-  /** Fraction (0..1) of total_limit at/above which to WARN. Default 0.8. */
-  highWaterFraction?: number;
+  /** WARN when total_limit - total_consumed falls below this many bytes. Default 0.5 MB. */
+  warnRemainingBytes?: number;
 }
 
+const DEFAULT_WARN_REMAINING_BYTES = 500_000;
+
 /**
- * Run ONE traffic-status poll: fetch, then log consumed/limit at info and warn
- * past the high-water mark. Never throws — a Scan error is logged at warn and
- * swallowed so the interval keeps polling. Returns the parsed numbers (or null
- * on error) for tests/assertions.
+ * Run ONE traffic-status poll: fetch, then warn when the remaining traffic is
+ * below the floor, or else log the numbers at info when `logInfo` (default
+ * true). Never throws — a Scan error is logged at warn and swallowed so the
+ * interval keeps polling. Returns the parsed numbers (or null on error) for
+ * tests/assertions.
  *
  * Exported separately from the interval wiring so a single poll can be unit
  * tested without driving timers.
  */
 export async function pollTrafficOnce(
-  deps: TrafficMonitorDeps
-): Promise<{ consumed: number; limit: number; fraction: number } | null> {
-  const highWater = deps.highWaterFraction ?? 0.8;
+  deps: TrafficMonitorDeps,
+  opts?: { logInfo?: boolean }
+): Promise<{ consumed: number; limit: number; remaining: number } | null> {
+  const floor = deps.warnRemainingBytes ?? DEFAULT_WARN_REMAINING_BYTES;
   try {
     const status = await deps.scan.getTrafficStatus(
       deps.synchronizerId,
@@ -58,24 +65,22 @@ export async function pollTrafficOnce(
     );
     const consumed = status.traffic_status.actual.total_consumed;
     const limit = status.traffic_status.actual.total_limit;
-    // limit 0 (or missing) → undefined fraction; treat as 0 to avoid div-by-zero
-    // and a spurious WARN, but still surface the raw numbers at info.
-    const fraction = limit > 0 ? consumed / limit : 0;
+    const remaining = limit - consumed;
     const fields = {
       memberId: deps.memberId,
       total_consumed: consumed,
       total_limit: limit,
-      fraction: Number(fraction.toFixed(4)),
+      remaining,
     };
-    if (limit > 0 && fraction >= highWater) {
+    if (remaining < floor) {
       deps.log.warn(
         fields,
-        `facilitator GS traffic at ${(fraction * 100).toFixed(1)}% of limit (high-water ${(highWater * 100).toFixed(0)}%)`
+        `facilitator GS traffic low: ${(remaining / 1_000_000).toFixed(1)} MB left (warns below ${floor / 1_000_000} MB)`
       );
-    } else {
+    } else if (opts?.logInfo ?? true) {
       deps.log.info(fields, "facilitator GS traffic budget");
     }
-    return { consumed, limit, fraction };
+    return { consumed, limit, remaining };
   } catch (err) {
     deps.log.warn(
       { err, memberId: deps.memberId },
@@ -86,6 +91,7 @@ export async function pollTrafficOnce(
 }
 
 const DEFAULT_INTERVAL_MS = 60_000;
+const INFO_EVERY_POLLS = 10;
 
 /**
  * Start the background traffic-budget poller. Returns the NodeJS.Timeout (so a
@@ -120,11 +126,11 @@ export function startTrafficMonitor(
   }
 
   const liveDeps: TrafficMonitorDeps = { ...deps, memberId: deps.memberId };
+  let polls = 0;
+  const poll = () => void pollTrafficOnce(liveDeps, { logInfo: polls++ % INFO_EVERY_POLLS === 0 });
   // Fire-and-forget first poll at boot (errors are swallowed inside pollTrafficOnce).
-  void pollTrafficOnce(liveDeps);
-  const timer = setInterval(() => {
-    void pollTrafficOnce(liveDeps);
-  }, intervalMs);
+  poll();
+  const timer = setInterval(poll, intervalMs);
   timer.unref();
   return timer;
 }
