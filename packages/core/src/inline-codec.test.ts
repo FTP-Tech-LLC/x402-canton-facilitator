@@ -132,6 +132,16 @@ describe("inline codec — framing", () => {
     ).toThrow(InlineCodecError);
   });
 
+  it("rejects a member followed by a copy of its own trailer, with or without bytes between", () => {
+    // The trailer check passes both: the copy agrees with the output.
+    const gz = encodeInlinePayload(Buffer.from("prepared-transaction-bytes ".repeat(40)));
+    const trailer = gz.subarray(gz.length - 8);
+    expect(() => decodeInlinePayload(Buffer.concat([gz, trailer]))).toThrow(/follow the deflate stream/);
+    expect(() =>
+      decodeInlinePayload(Buffer.concat([gz, Buffer.from([0xaa, 0xbb, 0xcc]), trailer]))
+    ).toThrow(/follow the deflate stream/);
+  });
+
   it("rejects a member carrying a filename (FNAME)", () => {
     const raw = Buffer.from("named member payload");
     const named = craftMember(raw, 0x08, Buffer.from("payload.bin\0", "utf8"));

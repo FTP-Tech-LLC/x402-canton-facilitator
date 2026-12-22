@@ -45,9 +45,10 @@ services:
         max-file: "5"
 
   facilitator:
-    # A /settle can wait about 57s on the ledger and shutdown drains for up to
-    # 55s. Docker's default 10s stop would kill a payment mid-flight.
-    stop_grace_period: 70s
+    # A /settle can take its settle deadline (55s by default, at most 60s) and
+    # shutdown drains 10s past it. Docker's default 10s stop would kill a
+    # payment mid-flight.
+    stop_grace_period: 80s
     image: ${IMAGE_TAG:-canton-x402-facilitator:latest}
     container_name: canton-x402-facilitator
     restart: unless-stopped

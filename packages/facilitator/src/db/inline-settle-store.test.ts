@@ -60,11 +60,9 @@ describe("inline settle store — postgres, and what it does when the DB is down
     };
   }
 
-  it("FAILS OPEN on read: an unreadable store means relay again, never refuse", async () => {
-    // Costing traffic is recoverable. Refusing a settle because a cost-guard is
-    // unavailable would turn a degraded cache into a payment outage.
+  it("an unreadable store rejects the read, never reads as 'never seen': a tombstone may be behind it", async () => {
     const s = createPostgresInlineSettleStore(execThrows());
-    expect(await s.getRecord("aa")).toBeNull();
+    await expect(s.getRecord("aa")).rejects.toThrow("database unreachable");
   });
 
   it("FAILS OPEN on write: the funds already moved, so the response must not depend on it", async () => {
@@ -105,8 +103,8 @@ describe("inline settle store — postgres, and what it does when the DB is down
         return { rows: [{ update_id: "u" }], rowCount: 1 };
       },
     });
-    // First call rides out the outage, fail-open.
-    expect(await s.getRecord("aa")).toBeNull();
+    // First call meets the outage.
+    await expect(s.getRecord("aa")).rejects.toThrow("database restarting");
     // The database is healthy again — so must the store be.
     expect(await s.getRecord("aa")).toEqual({ state: "settled", updateId: "u" });
     expect(seen).toContain("SELECT");
@@ -278,6 +276,110 @@ describe("the dispatch marker — Postgres SQL shape", () => {
     // Truthy, so the caller dispatches; and distinct, so it knows no mark
     // guards a retry of this submission.
     expect(await s.recordDispatched("aa")).toBe("unrecorded");
+    await expect(s.getRecord("aa")).rejects.toThrow("db down");
+  });
+});
+
+describe("open dispatch marks, for the open_dispatch_marks gauge", () => {
+  it("in memory: counts dispatched rows older than the age, never settled, tombstoned or newer ones", async () => {
+    let now = 1_000_000;
+    const s = createInMemoryInlineSettleStore({ now: () => now });
+    await s.recordDispatched("old", { submissionId: "s-old" });
+    await s.recordDispatched("old-settled");
+    await s.recordSettled("old-settled", "u1");
+    await s.recordDispatched("old-rejected", { submissionId: "s-rej" });
+    await s.recordRejected("old-rejected", "s-rej", "invalid_exact_canton_input_contention");
+    now += 150_000;
+    await s.recordDispatched("new", { submissionId: "s-new" });
+    now += 1_000;
+    expect(await s.countOpenDispatched(120_000)).toBe(1);
+    await s.clearDispatched("old", "s-old");
+    expect(await s.countOpenDispatched(120_000)).toBe(0);
+  });
+
+  it("postgres: counts rows with no update_id and no tombstone older than the age, and rejects when it cannot read", async () => {
+    const seen: Array<{ q: string; p: unknown[] }> = [];
+    const s = createPostgresInlineSettleStore({
+      async query(q: string, p?: unknown[]) {
+        seen.push({ q: q.replace(/\s+/g, " ").trim(), p: p ?? [] });
+        return { rows: [{ open: 3 }], rowCount: 1 };
+      },
+    });
+    expect(await s.countOpenDispatched(120_000)).toBe(3);
+    const count = seen.find((x) => x.q.startsWith("SELECT count(*)"))!;
+    expect(count.q).toMatch(
+      /WHERE update_id IS NULL AND rejected IS NULL AND settled_at < now\(\) - \(\$1::bigint \* interval '1 millisecond'\)/
+    );
+    expect(count.p).toEqual(["120000"]);
+
+    const down = createPostgresInlineSettleStore({
+      async query() {
+        throw new Error("db down");
+      },
+    });
+    await expect(down.countOpenDispatched(120_000)).rejects.toThrow("db down");
+  });
+});
+
+describe("the tombstone and the clear scoped to one relay", () => {
+  it("in memory: a mediator timeout turns our own mark into a tombstone that nothing clears or replaces", async () => {
+    const s = createInMemoryInlineSettleStore();
+    await s.recordDispatched("aa", { submissionId: "s1", beginExclusive: 5 });
+    expect(await s.recordRejected("aa", "s2", "invalid_exact_canton_input_contention")).toBe(false);
+    expect(await s.recordRejected("aa", "s1", "invalid_exact_canton_input_contention")).toBe(true);
+    expect(await s.recordRejected("aa", "s1", "invalid_exact_canton_input_contention")).toBe(true);
+    expect(await s.getRecord("aa")).toEqual({ state: "rejected", errorReason: "invalid_exact_canton_input_contention" });
+    await s.clearDispatched("aa", "s1");
+    expect(await s.recordDispatched("aa", { submissionId: "s3" })).toBe(false);
+    expect(await s.getRecord("aa")).toEqual({ state: "rejected", errorReason: "invalid_exact_canton_input_contention" });
+    expect(await s.recordRejected("none", "s1", "invalid_exact_canton_input_contention")).toBe(false);
+  });
+
+  it("in memory: a clear drops only the mark of its own relay", async () => {
+    const s = createInMemoryInlineSettleStore();
+    await s.recordDispatched("aa", { submissionId: "newer" });
+    await s.clearDispatched("aa", "older");
+    expect(await s.getRecord("aa")).toEqual({ state: "dispatched", submissionId: "newer" });
+    await s.clearDispatched("aa", "newer");
     expect(await s.getRecord("aa")).toBeNull();
+  });
+
+  it("postgres: the clear, the tombstone and the read name the relay and the tombstone column", async () => {
+    const seen: Array<{ q: string; p: unknown[] }> = [];
+    let rowCount = 1;
+    const s = createPostgresInlineSettleStore({
+      async query(q: string, p?: unknown[]) {
+        seen.push({ q: q.replace(/\s+/g, " ").trim(), p: p ?? [] });
+        return { rows: [{ update_id: null, rejected: "invalid_exact_canton_input_contention" }], rowCount };
+      },
+    });
+    await s.clearDispatched("aa", "s1");
+    expect(seen.at(-1)).toEqual({
+      q: "DELETE FROM inline_settles WHERE tx_hash = $1 AND update_id IS NULL AND rejected IS NULL AND submission_id = $2",
+      p: ["aa", "s1"],
+    });
+    expect(await s.recordRejected("aa", "s1", "invalid_exact_canton_input_contention")).toBe(true);
+    expect(seen.at(-1)).toEqual({
+      q: "UPDATE inline_settles SET rejected = $3 WHERE tx_hash = $1 AND update_id IS NULL AND submission_id = $2",
+      p: ["aa", "s1", "invalid_exact_canton_input_contention"],
+    });
+    rowCount = 0;
+    expect(await s.recordRejected("aa", "s9", "invalid_exact_canton_input_contention")).toBe(false);
+    expect(await s.getRecord("aa")).toEqual({ state: "rejected", errorReason: "invalid_exact_canton_input_contention" });
+    expect(seen.some((x) => x.q === "ALTER TABLE inline_settles ADD COLUMN IF NOT EXISTS rejected text")).toBe(true);
+  });
+
+  it("postgres: a tombstone that cannot be written says so", async () => {
+    const errors: string[] = [];
+    const s = createPostgresInlineSettleStore(
+      {
+        async query() {
+          throw new Error("db down");
+        },
+      },
+      (op) => errors.push(op)
+    );
+    expect(await s.recordRejected("aa", "s1", "invalid_exact_canton_input_contention")).toBe(false);
+    expect(errors).toEqual(["recordRejected"]);
   });
 });

@@ -75,6 +75,9 @@ services:
       context: ../..
       dockerfile: packages/facilitator/Dockerfile
     restart: unless-stopped
+    # Above the drain (settle deadline + 10 s, src/shutdown.ts), so WE decide
+    # when to stop waiting rather than being killed mid-payment.
+    stop_grace_period: 80s
     depends_on:
       postgres:
         condition: service_healthy

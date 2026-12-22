@@ -3,6 +3,7 @@ import Fastify from "fastify";
 import { registerRegistryRoutes } from "./routes.js";
 import type { RegistryRouteServices } from "./routes.js";
 import { ScanBudgetRefusedError } from "../scan-budget.js";
+import { MAX_PARAM_LENGTH } from "../server-options.js";
 
 const OPERATOR_TOKEN = "test-operator-token";
 const AUTH = { authorization: `Bearer ${OPERATOR_TOKEN}` };
@@ -339,6 +340,34 @@ describe("registerRegistryRoutes", () => {
       const j = res.json() as { hasPreapproval: boolean; guidance?: string };
       expect(j.hasPreapproval).toBe(false);
       expect(j.guidance).toMatch(/TransferPreapproval/);
+    });
+
+    describe("long party ids reach the route with the server's router options", () => {
+      const statusUrl = (segment: string) => `/v1/merchants/${segment}/preapproval-status?admin=dso::1220`;
+      const build = async () => {
+        const app = Fastify({ routerOptions: { maxParamLength: MAX_PARAM_LENGTH } });
+        await registerRegistryRoutes(app, makeServices({ scan: scanKind("offer") }));
+        return app;
+      };
+
+      it.each([
+        ["102", "c2ef9ce8cffe23343f310f32635501f6::12206b146d0383996179b717e689299956036467e9a255ec58bc01c41c3982b14348"],
+        ["255", `${"p".repeat(185)}::1220${"ab".repeat(32)}`],
+      ])("a %s-character id, plain and percent-encoded", async (length, party) => {
+        expect(party).toHaveLength(Number(length));
+        const app = await build();
+        for (const segment of [party, encodeURIComponent(party)]) {
+          const res = await app.inject({ method: "GET", url: statusUrl(segment) });
+          expect(res.statusCode).toBe(200);
+          expect(res.json().merchant).toBe(party);
+        }
+      });
+
+      it("a 256-character id is refused with 414", async () => {
+        const app = await build();
+        const res = await app.inject({ method: "GET", url: statusUrl(`${"p".repeat(186)}::1220${"ab".repeat(32)}`) });
+        expect(res.statusCode).toBe(414);
+      });
     });
 
     it("the Canton Coin check is rate-limited per caller before it asks the Scan", async () => {

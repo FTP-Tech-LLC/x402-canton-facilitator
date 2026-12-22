@@ -143,6 +143,24 @@ export function tradecraftHelperTemplate(swapOrder: string | undefined): string 
 /** The ledger filter for one party: the allowlisted Tradecraft templates, the
  *  venue's batch helper of the swap order's package (for fill amounts) and, if
  *  listed, the allocation interface with its views. */
+/** The offset a participant pruned its history up to, from its refusal of a read that starts
+ *  before it (PARTICIPANT_PRUNED_DATA_ACCESSED names it as `earliest_offset`); undefined for any
+ *  other error. Reads starting right after that offset succeed (MainNet node 2, 2026-12-04). */
+export function prunedOffsetOf(err: unknown): number | undefined {
+  const e = err as { status?: unknown; responseBody?: unknown } | null;
+  if (e?.status !== 400 || typeof e.responseBody !== "string") return undefined;
+  let body: { code?: unknown; context?: { earliest_offset?: unknown } };
+  try {
+    body = JSON.parse(e.responseBody) as typeof body;
+  } catch {
+    return undefined;
+  }
+  if (body.code !== "PARTICIPANT_PRUNED_DATA_ACCESSED") return undefined;
+  const raw = body.context?.earliest_offset;
+  const n = typeof raw === "string" && /^\d+$/.test(raw) ? Number(raw) : typeof raw === "number" ? raw : NaN;
+  return Number.isSafeInteger(n) && n > 0 ? n : undefined;
+}
+
 export function tradecraftUpdatesFilter(
   party: string,
   ids: ReturnType<typeof tradecraftReadIds>

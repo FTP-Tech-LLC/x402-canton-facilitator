@@ -108,6 +108,22 @@ describe("CC amount-unit conversion (atomic <-> Decimal, 1 CC = 10^10)", () => {
       expect(() => atomicToDecimalCC("-1")).toThrow(/invalid CC atomic/);
     });
   });
+
+  describe("an amount longer than a Daml Numeric 10 is refused before any BigInt work", () => {
+    const largest = `${"9".repeat(28)}.${"9".repeat(10)}`;
+    it("the largest ledger amount still converts both ways", () => {
+      expect(atomicToDecimalCC("9".repeat(38))).toBe(largest);
+      expect(decimalToAtomicCC(largest)).toBe("9".repeat(38));
+    });
+    it("one digit more is refused", () => {
+      expect(() => atomicToDecimalCC("9".repeat(39))).toThrow(/more than 38 digits/);
+      expect(() => decimalToAtomicCC(`9${largest}`)).toThrow(/more than 38 digits/);
+    });
+    it("a huge amount is refused, not converted", () => {
+      expect(() => wireAmountToLedgerDecimal("exact", "9".repeat(1_000_000))).toThrow(/more than 38 digits/);
+      expect(() => decimalToAtomicCC(`1.${"0".repeat(50_000)}1`)).toThrow(/more than 38 digits/);
+    });
+  });
 });
 
 describe("unit-by-scheme boundary (atomic-by-scheme, BACK-COMPAT)", () => {

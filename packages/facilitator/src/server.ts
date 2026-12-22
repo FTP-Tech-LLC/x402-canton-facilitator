@@ -6,6 +6,7 @@
  *   - POST /settle
  *   - GET  /supported
  *   - GET  /discovery/resources
+ *   - GET  /discovery/search
  *   - GET  /health
  *   - POST /close
  *
@@ -32,7 +33,8 @@ import { getEventTrafficSummaryWithFallback } from "@ftptech/x402-canton-ledger"
 import { startTrafficMonitor } from "./traffic-monitor.js";
 import { startPaidMarkerWorker } from "./workers/paid-marker-worker.js";
 import { cantonErrSerializer } from "./log-serializers.js";
-import { createShutdownHandler } from "./shutdown.js";
+import { createShutdownHandler, drainDeadlineMs } from "./shutdown.js";
+import { MAX_PARAM_LENGTH, QuietReadsLogController } from "./server-options.js";
 
 async function main(): Promise<void> {
   const config = loadConfig();
@@ -51,8 +53,8 @@ async function main(): Promise<void> {
     // 8 MiB. The relay /v1/wallet/* POSTs (prepare/execute/allocate/onboard)
     // carry a prepared Canton tx plus disclosed contracts (AmuletRules blob +
     // mining rounds + one blob per input holding), which blows past a tight
-    // limit once a wallet holds many amulets. /verify and /settle bodies stay
-    // small and are rate-limited, so the wider limit is not an abuse surface.
+    // limit once a wallet holds many amulets. /verify and /settle set their
+    // own 64 KiB limit.
     bodyLimit: 8 * 1024 * 1024,
     // The facilitator runs behind a reverse proxy (Caddy/Nginx). `trustProxy`
     // controls how Fastify resolves `req.ip` from X-Forwarded-For — this is the
@@ -63,6 +65,8 @@ async function main(): Promise<void> {
     // trust) would let a client set `req.ip` to an arbitrary value via XFF and
     // defeat both limiters; it is opt-in and warned about below.
     trustProxy: config.trustProxy,
+    routerOptions: { maxParamLength: MAX_PARAM_LENGTH },
+    logController: new QuietReadsLogController(),
   });
 
   if (config.trustProxy === true) {
@@ -134,6 +138,12 @@ async function main(): Promise<void> {
     new Promise<number>((done) => setTimeout(() => done(0), 5_000).unref()),
   ]);
   app.log.info({ seeded }, "served merchants seeded from recent settled payments");
+  if (!config.dbUrl && config.settleDispatchMarkMode === "enforce") {
+    app.log.warn(
+      "inline settle records are kept in memory (no DATABASE_URL): a restart forgets dispatch marks " +
+        "and tombstones, and bytes a payer was told are dead can then be relayed again; use Postgres in production"
+    );
+  }
 
   await registerHealthRoute(app);
   await registerReadyRoute(app, services.readiness);
@@ -144,9 +154,21 @@ async function main(): Promise<void> {
   await registerDiscoveryResourcesRoute(app, config);
   await registerRegistryRoutes(app, services);
   await registerWalletRoutes(app, services);
-  // Inline settle records are a traffic-cost guard, not a ledger record: they
-  // only need to outlive the window in which a client legitimately retries.
+  // Inline settle records answer repeats, and their tombstones keep bytes whose
+  // payer was told to pay again from being relayed: they must outlive the
+  // bytes' execute-before (at most 3600 s) and a client's retries.
   // 60s cadence, 24h retention.
+  const refreshOpenMarks = (): void =>
+    void services.inlineSettles
+      .countOpenDispatched(120_000)
+      .then((open) => services.metrics.setOpenDispatchMarks(open))
+      .catch((err) =>
+        app.log.warn(
+          { err: err instanceof Error ? err.message : String(err) },
+          "open dispatch marks not counted; the gauge keeps its last value"
+        )
+      );
+  refreshOpenMarks();
   setInterval(() => {
     services.inlineSettles
       .sweep(86_400_000)
@@ -156,6 +178,7 @@ async function main(): Promise<void> {
           "inline settle sweep failed"
         )
       );
+    refreshOpenMarks();
   }, 60_000).unref();
   await registerCloseRoute(app, config.enableCloseRoute);
   await registerAttributionRoute(app, services);  // before listen — decision #9
@@ -192,6 +215,7 @@ async function main(): Promise<void> {
     scan: services.scan,
     synchronizerId: services.synchronizerId,
     memberId: services.facilitatorMemberId,
+    warnRemainingBytes: config.trafficWarnRemainingBytes,
     log: {
       info: (obj, msg) => app.log.info(obj, msg),
       warn: (obj, msg) => app.log.warn(obj, msg),
@@ -203,6 +227,7 @@ async function main(): Promise<void> {
   // stuck ledger call meant waiting for the orchestrator's SIGKILL instead: the
   // same stop, later, with no final log line about what was left in flight.
   const shutdown = createShutdownHandler({
+    deadlineMs: drainDeadlineMs(config.settleDeadlineMs),
     close: () => app.close(),
     exit: (code) => process.exit(code),
     log: {

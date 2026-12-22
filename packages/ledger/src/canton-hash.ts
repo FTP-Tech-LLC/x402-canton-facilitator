@@ -217,6 +217,139 @@ export async function recomputeHash(
   return hashPreparedTransaction(prepared, "base64");
 }
 
+/** One root of a prepared transaction, as the participant will run it. */
+export interface PreparedRoot {
+  kind: "exercise" | "create" | "fetch" | "rollback" | "missing";
+  /** The exercised choice, for an exercise. */
+  choiceId?: string;
+  /** Template module and entity names, for an exercise or a create. */
+  templateModule?: string;
+  templateEntity?: string;
+}
+
+/** A decoded prepared transaction: its roots, and its signing hash over the
+ *  signed content only. */
+export interface PreparedInspection {
+  roots: PreparedRoot[];
+  /** The submitting parties, as signed. */
+  actAs: string[];
+  /**
+   * The V2 signing hash, hex, over what the hash covers and nothing else, so
+   * every encoding of the same signed transaction gives the same answer and
+   * costs the same budget: global key mappings, input contracts' event blobs,
+   * nodes the roots do not reach and seeds no hashed node reads are not
+   * signed, and are dropped before the graph and budget checks. Throws
+   * PreparedTransactionGraphError for a tree that is not one (a node seed
+   * given twice included), PreparedTransactionBudgetError past `maxSteps`.
+   */
+  signedHashHex(maxSteps: number): Promise<string>;
+}
+
+/**
+ * Decode a prepared transaction once and describe its roots. Throws when the
+ * bytes do not decode, and PreparedTransactionGraphError when a node id
+ * appears twice or is not a plain decimal: a participant reads ids as
+ * integers, so "03" and "3" name one node there and two here.
+ */
+export function inspectPreparedTransaction(preparedTransactionB64: string): PreparedInspection {
+  const prepared = decodePreparedTransaction(preparedTransactionB64);
+  const tx = prepared.transaction;
+  const byId = new Map<string, DecodedNode>();
+  const canonical = (id: string) => {
+    if (!/^(0|[1-9]\d{0,8})$/.test(id)) {
+      throw new PreparedTransactionGraphError(`node id ${idLabel(id)} is not a plain decimal`);
+    }
+  };
+  for (const node of tx?.nodes ?? []) {
+    canonical(node.nodeId);
+    if (byId.has(node.nodeId)) {
+      throw new PreparedTransactionGraphError(`node id ${idLabel(node.nodeId)} appears twice`);
+    }
+    byId.set(node.nodeId, node);
+    for (const child of childIds(node)) canonical(child);
+  }
+  for (const root of tx?.roots ?? []) canonical(root);
+  const roots = (tx?.roots ?? []).map((id): PreparedRoot => {
+    const node = byId.get(id);
+    const v = node?.versionedNode;
+    if (!node || v?.oneofKind !== "v1") return { kind: "missing" };
+    const t = v.v1.nodeType;
+    if (t.oneofKind === "exercise") {
+      return {
+        kind: "exercise",
+        choiceId: t.exercise.choiceId,
+        templateModule: t.exercise.templateId?.moduleName ?? "",
+        templateEntity: t.exercise.templateId?.entityName ?? "",
+      };
+    }
+    if (t.oneofKind === "create") {
+      return {
+        kind: "create",
+        templateModule: t.create.templateId?.moduleName ?? "",
+        templateEntity: t.create.templateId?.entityName ?? "",
+      };
+    }
+    if (t.oneofKind === "fetch") return { kind: "fetch" };
+    if (t.oneofKind === "rollback") return { kind: "rollback" };
+    return { kind: "missing" };
+  });
+  return {
+    roots,
+    actAs: [...(prepared.metadata?.submitterInfo?.actAs ?? [])],
+    async signedHashHex(maxSteps: number): Promise<string> {
+      const signed = signedContent(prepared, byId);
+      assertHashableNodeGraph(signed);
+      assertHashBudget(signed, maxSteps);
+      return Buffer.from(await hashPreparedTransaction(signed, "base64"), "base64").toString("hex");
+    },
+  };
+}
+
+/** What the V2 hash reads (core-tx-visualizer encodePreparedTransaction): the
+ *  nodes reachable from the roots, the seeds of their create and exercise
+ *  nodes, and the metadata without global key mappings or event blobs. */
+function signedContent(prepared: DecodedPrepared, byId: ReadonlyMap<string, DecodedNode>): DecodedPrepared {
+  const tx = prepared.transaction;
+  const meta = prepared.metadata;
+  const out: DecodedPrepared = { ...prepared };
+  if (tx) {
+    const reached = new Set<string>();
+    const stack = [...tx.roots];
+    while (stack.length > 0 && reached.size <= MAX_HASHED_NODES) {
+      const id = stack.pop() as string;
+      if (reached.has(id)) continue;
+      reached.add(id);
+      const node = byId.get(id);
+      if (node) for (const child of childIds(node)) stack.push(child);
+    }
+    const nodes = tx.nodes.filter((n) => reached.has(n.nodeId));
+    const seeded = new Set<string>();
+    for (const n of nodes) {
+      const t = n.versionedNode.oneofKind === "v1" ? n.versionedNode.v1.nodeType.oneofKind : undefined;
+      if (t === "create" || t === "exercise") seeded.add(n.nodeId);
+    }
+    const seen = new Set<string>();
+    const nodeSeeds = tx.nodeSeeds.filter((s) => {
+      const id = String(s.nodeId);
+      if (!seeded.has(id)) return false;
+      if (seen.has(id)) {
+        throw new PreparedTransactionGraphError(`the seed of node ${idLabel(id)} appears twice`);
+      }
+      seen.add(id);
+      return true;
+    });
+    out.transaction = { ...tx, nodes, nodeSeeds };
+  }
+  if (meta) {
+    out.metadata = {
+      ...meta,
+      globalKeyMapping: [],
+      inputContracts: meta.inputContracts.map((c) => ({ ...c, eventBlob: new Uint8Array() })),
+    };
+  }
+  return out;
+}
+
 /**
  * Refuse a transaction that takes more than `max` hashing steps
  * (`MAX_HASHED_STEPS`) or nests deeper than `MAX_HASHED_VALUE_DEPTH`. Counts

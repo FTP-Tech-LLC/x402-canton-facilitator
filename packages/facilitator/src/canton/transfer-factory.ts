@@ -1,4 +1,4 @@
-import type { CantonClient } from "@ftptech/x402-canton-ledger";
+import { CantonError, type CantonClient } from "@ftptech/x402-canton-ledger";
 import type { ScanClient, TransferPreapprovalRecord } from "@ftptech/x402-canton-ledger";
 
 /**
@@ -157,6 +157,9 @@ export interface TfExecuteResult {
 
 const DEFAULT_CONFIRM_RETRY = { attempts: 4, delayMs: 500 };
 
+/** Least of a deadline worth sending an execute with. */
+export const SUBMIT_FLOOR_MS = 5_000;
+
 /**
  * The submission was ACCEPTED by the participant (the /execute POST returned)
  * but its outcome could not be read. It may be committing right now.
@@ -297,6 +300,9 @@ export class TransferFactoryService {
      *  for an archived `Splice.Amulet:Amulet` (which only Canton Coin emits).
      *  Omitted / an Amulet admin → the Amulet archive check, unchanged. */
     instrumentAdmin?: string;
+    /** Epoch ms by which the execute and the completion wait must be over;
+     *  past it the outcome is unknown. Absent: their own timeouts. */
+    deadline?: number;
   }): Promise<TfExecuteResult> {
     // The caller may hand us the offset it ALREADY recorded with its
     // pre-dispatch intent row. Using that one rather than reading a fresh
@@ -316,6 +322,12 @@ export class TransferFactoryService {
     }
     const offset0 =
       input.beginExclusive ?? (await ledger.client.getLedgerEnd()).offset;
+    // Checked after every read above and right before the POST: an execute
+    // that is aborted can still reach the participant, so with too little
+    // time left it is not sent at all.
+    if (input.deadline !== undefined && input.deadline - Date.now() < SUBMIT_FLOOR_MS) {
+      throw new CantonError("execute not sent: too little of the settle deadline left", "NOT_SENT");
+    }
     const r = await ledger.client.interactiveSubmissionExecute({
       preparedTransaction: input.preparedTransaction,
       hashingSchemeVersion: input.hashingSchemeVersion,
@@ -328,7 +340,7 @@ export class TransferFactoryService {
       // it). Idempotency is handled upstream (the inline settle store), so no
       // dedup window.
       deduplicationPeriod: { Empty: {} },
-    });
+    }, ...(input.deadline !== undefined ? ([{ timeoutMs: input.deadline - Date.now() }] as const) : []));
     // THE EXECUTE POST HAS RETURNED 200. The submission is accepted and will be
     // sequenced; /execute is async and normally answers `{}` with the updateId
     // arriving on the completion stream. So everything below is reading the
@@ -336,7 +348,7 @@ export class TransferFactoryService {
     // can never unmake it.
     //
     // The confirm-read further down already knows that. This step did not.
-    // pollCompletionUpdateId gives up with INVALID_RESPONSE after ~12s, and it
+    // pollCompletionUpdateId gives up with INVALID_RESPONSE at its deadline, and it
     // gets there on ANY failure of the completion read — readCompletions turns a
     // 401 after a token refresh, a participant 5xx, or a 502/504 from the bridge
     // in front of it into an empty list. That error escaped execute() and
@@ -355,7 +367,8 @@ export class TransferFactoryService {
           ledger.userId,
           input.payer,
           input.submissionId,
-          offset0
+          offset0,
+          ...(input.deadline !== undefined ? ([{ deadline: input.deadline }] as const) : [])
         );
       } catch (err) {
         if ((err as { code?: unknown } | null)?.code === "SUBMISSION_FAILED") {
@@ -444,7 +457,7 @@ export class TransferFactoryService {
     instrumentAdmin?: string;
   }): Promise<
     | { state: "settled"; updateId: string; transferred: boolean; confirmInconclusive: boolean }
-    | { state: "rejected"; message: string }
+    | { state: "rejected"; message: string; status?: unknown }
     | { state: "unknown" }
   > {
     let found: Awaited<ReturnType<TransferFactoryDeps["client"]["findCompletion"]>>;
@@ -471,7 +484,7 @@ export class TransferFactoryService {
     }
     if (found.kind === "absent") return { state: "unknown" };
     if (found.kind === "rejected") {
-      return { state: "rejected", message: found.message };
+      return { state: "rejected", message: found.message, status: found.status };
     }
     // A completion with an empty updateId cannot be confirmed against, and
     // guessing "transferred" from a blank id would be inventing a settlement.

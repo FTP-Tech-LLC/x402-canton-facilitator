@@ -44,17 +44,31 @@ describe("createMetrics", () => {
     expect(text).toMatch(/outcome="committed_zero_funds_burn"\} 2/);
   });
 
-  it("labels settle_total by result", async () => {
+  it("labels settle_total by result and instrument, so a sum by result still counts every outcome", async () => {
     const m = createMetrics({ collectDefault: false });
-    m.recordSettle("ok");
-    m.recordSettle("ok");
+    m.recordSettle("ok", "Amulet");
+    m.recordSettle("ok", "USDXLR");
     m.recordSettle("validation_failed");
-    expect(
-      await m.registry.getSingleMetricAsString("x402_facilitator_settle_total")
-    ).toMatch(/result="ok"\} 2/);
-    expect(
-      await m.registry.getSingleMetricAsString("x402_facilitator_settle_total")
-    ).toMatch(/result="validation_failed"\} 1/);
+    const text = await m.registry.getSingleMetricAsString("x402_facilitator_settle_total");
+    expect(text).toMatch(/result="ok",instrument="Amulet"\} 1/);
+    expect(text).toMatch(/result="ok",instrument="USDXLR"\} 1/);
+    expect(text).toMatch(/result="validation_failed",instrument="other"\} 1/);
+    const ok = (await m.settleTotal.get()).values
+      .filter((v) => v.labels.result === "ok")
+      .reduce((n, v) => n + v.value, 0);
+    expect(ok).toBe(2);
+  });
+
+  it("sets the open dispatch marks gauge and when it was refreshed, which stays 0 until it is", async () => {
+    const m = createMetrics({ collectDefault: false });
+    expect(await m.registry.metrics()).toContain("x402_facilitator_open_dispatch_marks_refreshed_seconds 0");
+    const before = Date.now() / 1000;
+    m.setOpenDispatchMarks(3);
+    const text = await m.registry.metrics();
+    expect(text).toContain("x402_facilitator_open_dispatch_marks 3");
+    const at = Number(/^x402_facilitator_open_dispatch_marks_refreshed_seconds (\S+)$/m.exec(text)?.[1]);
+    expect(at).toBeGreaterThanOrEqual(before);
+    expect(at).toBeLessThanOrEqual(Date.now() / 1000);
   });
 
   it("labels ratelimit_rejected_total by scope", async () => {
@@ -107,9 +121,9 @@ describe("createMetrics", () => {
     const sb = await b.registry.getSingleMetricAsString(
       "x402_facilitator_settle_total"
     );
-    expect(sa).toMatch(/result="ok"\} 1/);
+    expect(sa).toMatch(/result="ok",instrument="other"\} 1/);
     // b never recorded — no ok sample.
-    expect(sb).not.toMatch(/result="ok"\} 1/);
+    expect(sb).not.toMatch(/result="ok"/);
   });
 });
 

@@ -73,6 +73,8 @@ export interface FacilitatorConfig {
    *  markers it stays optional; the traffic monitor then logs once and is
    *  inert. Set via CANTON_FACILITATOR_MEMBER_ID. */
   facilitatorMemberId: string | undefined;
+  /** CANTON_X402_TRAFFIC_WARN_REMAINING_MB (default 0.5) in bytes, 1 MB = 1e6: the traffic monitor warns below it. */
+  trafficWarnRemainingBytes: number;
   synchronizerId: string;            // Global Synchronizer id we settle on
   scanUrl: string;                   // SV Scan or validator-local Scan proxy
   /** Alternate SV Scan base URLs (comma-separated `CANTON_SCAN_FALLBACK_URLS`),
@@ -126,7 +128,8 @@ export interface FacilitatorConfig {
   /** executeBefore horizon (seconds) when the client does not request one. */
   tfDefaultExecuteBeforeSeconds: number;
   /** Hard ceiling on a client-requested executeBefore horizon (seconds) —
-   *  also bounds how long a payer-signed submission stays settleable. */
+   *  also bounds how long a payer-signed submission stays settleable. At most
+   *  3600, so the 24 h sweep never drops a tombstone of bytes still valid. */
   tfMaxExecuteBeforeSeconds: number;
   /** Operational guards for /settle (v1 settlement pays the GS traffic fee, so
    *  /settle is a cost + griefing surface). Per-payer + global sliding-window
@@ -150,6 +153,15 @@ export interface FacilitatorConfig {
    *  one early failure at 100% fraction cannot trip it. Default 10.
    *  `CANTON_X402_SETTLE_BREAKER_MIN_SAMPLES`. */
   settleBreakerMinSamples: number;
+  /** How long a relayed submission's completion is waited for, ms. A mediator
+   *  timeout is reported 30 s after sequencing and has to fit inside. Default
+   *  40000, 31000-45000 or the start is refused. `CANTON_X402_COMPLETION_WAIT_MS`. */
+  completionWaitMs: number;
+  /** Budget for one /settle from its arrival, ms: the relay's execute and its
+   *  completion wait end by then, so a merchant SDK that waits 65 s always gets
+   *  an answer. Default 55000, 31000-60000 or the start is refused.
+   *  `CANTON_X402_SETTLE_DEADLINE_MS`. */
+  settleDeadlineMs: number;
   /**
    * Topology reader (packages/topology-reader): where the inline arm gets a
    * payer's protocol signing key so it can verify the payment's signature.
@@ -208,9 +220,11 @@ export interface FacilitatorConfig {
    * `provider` merchant policy. Default empty.
    */
   acceptedFeePayers: string[];
-  /** Rollout stage for the /settle unknown-outcome guard: off (default,
-   *  identical to the pre-guard build) | observe (record + metric, response
-   *  unchanged) | enforce (503 on an unresolved mark). */
+  /** Rollout stage for the /settle unknown-outcome guard: off (default, no
+   *  mark) | observe (record + metric) | enforce (503 on an unresolved mark).
+   *  input_contention and insufficient_balance are answered only under
+   *  enforce, which tombstones the bytes first; off and observe answer
+   *  execute_failed instead. */
   settleDispatchMarkMode: "off" | "observe" | "enforce";
   /** How /settle answers a repeat of a settled payment and an unknown outcome:
    *  "spec" (default) as the scheme requires, a refusal carrying the updateId
@@ -248,6 +262,15 @@ export interface FacilitatorConfig {
    * record (routes/wallet.ts), so this quota is the bound that is proven.
    */
   walletSubmitRateMaxGlobal: number;
+  /** What callers without a trusted key may take of walletSubmitRateMaxGlobal, all together;
+   *  one network gets a third of it. Unset: three quarters of the global. Set it when the global
+   *  is raised for a partner's key, so the anonymous minute does not grow with it.
+   *  CANTON_X402_WALLET_SUBMIT_RATE_MAX_ANONYMOUS. */
+  walletSubmitRateMaxAnonymous?: number | undefined;
+  /** Relay submissions per minute for ONE trusted key (a partner's, the hosted MCP's), inside
+   *  the global. Unset: only the global bounds a key. With it, one key's burst cannot take the
+   *  minute of the others. CANTON_X402_WALLET_SUBMIT_RATE_MAX_PER_TRUSTED_KEY. */
+  walletSubmitRateMaxPerTrustedKey?: number | undefined;
   /** pay/prepare admissions per minute for a caller without a trusted key, per
    *  (party, caller IP) and per caller IP, charged before the participant read
    *  and the Scan resolve. Without them a successful prepare was unlimited, and
@@ -302,6 +325,11 @@ export interface FacilitatorConfig {
    *  (api.github.com/meta, reloaded daily). A trusted key still passes.
    *  CANTON_X402_WALLET_ONBOARD_BLOCK_GITHUB_ACTIONS=true. Default off. */
   walletOnboardBlockGithubActions: boolean;
+  /** A window in which onboard/finalize refuses new wallets (503 onboarding_paused), for a network topology
+   *  freeze: the day before a logical synchronizer upgrade no party can be allocated. ISO 8601 times with a
+   *  zone; outside the window nothing changes, so it ends by itself. onboard/prepare stays open (`import`
+   *  needs it). CANTON_X402_WALLET_ONBOARD_PAUSED_FROM and CANTON_X402_WALLET_ONBOARD_PAUSED_UNTIL. */
+  walletOnboardPause?: { fromMs: number; untilMs: number } | undefined;
   /** Part of walletOnboardDailyMax for callers with a trusted key, so accounts
    *  gathered on the hosted MCP cannot take the whole day either. Default:
    *  three quarters of walletOnboardDailyMax. `0` disables. */
@@ -852,6 +880,26 @@ function numericEnv(raw: string | undefined, fallback: number): number {
   return Number.isFinite(n) && n >= 0 ? n : fallback;
 }
 
+/** A positive integer from the environment, or undefined when unset or empty. Anything else
+ *  stops the start: for a cap, falling back to a default could open it wider than meant. */
+function optionalPositiveIntEnv(name: string, raw: string | undefined): number | undefined {
+  if (raw === undefined || raw.trim() === "") return undefined;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 1) throw new Error(`${name} must be a positive integer (got "${raw}")`);
+  return n;
+}
+
+/** An integer from the environment within [min, max]; unset or empty means the
+ *  default. Anything else stops the start. */
+function boundedIntEnv(name: string, raw: string | undefined, fallback: number, min: number, max: number): number {
+  if (raw === undefined || raw.trim() === "") return fallback;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < min || n > max) {
+    throw new Error(`${name} must be an integer from ${min} to ${max} (got "${raw}")`);
+  }
+  return n;
+}
+
 /** A positive integer from the environment; empty means the default. Zero is
  *  refused rather than read as "off": for the read-proof lookup budgets 0 would
  *  make every proof unverifiable, and a breaker of 0 parties or 0 ms is
@@ -985,6 +1033,26 @@ function parseCovalidation(coHostUid: string | undefined, network: string): Cova
     ownUid,
     oidc: oidcEnv as CovalidationConfig["oidc"],
   };
+}
+
+/** The onboarding pause window from its two env values: both or neither, ISO 8601 with a zone, UNTIL after FROM. */
+export function parseOnboardPause(from: string | undefined, until: string | undefined): { fromMs: number; untilMs: number } | undefined {
+  const f = from?.trim() ?? "";
+  const u = until?.trim() ?? "";
+  if (f === "" && u === "") return undefined;
+  if (f === "" || u === "") {
+    throw new Error("CANTON_X402_WALLET_ONBOARD_PAUSED_FROM and CANTON_X402_WALLET_ONBOARD_PAUSED_UNTIL are set together");
+  }
+  const iso = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/;
+  for (const [name, value] of [["FROM", f], ["UNTIL", u]] as const) {
+    if (!iso.test(value) || Number.isNaN(Date.parse(value))) {
+      throw new Error(`CANTON_X402_WALLET_ONBOARD_PAUSED_${name} is not an ISO 8601 time with a zone: ${value}`);
+    }
+  }
+  const fromMs = Date.parse(f);
+  const untilMs = Date.parse(u);
+  if (untilMs <= fromMs) throw new Error("CANTON_X402_WALLET_ONBOARD_PAUSED_UNTIL is not after CANTON_X402_WALLET_ONBOARD_PAUSED_FROM");
+  return { fromMs, untilMs };
 }
 
 export function loadConfig(): FacilitatorConfig {
@@ -1222,6 +1290,7 @@ export function loadConfig(): FacilitatorConfig {
     participantUrl: required("CANTON_PARTICIPANT_URL"),
     facilitatorParty: required("CANTON_FACILITATOR_PARTY"),
     facilitatorMemberId: process.env.CANTON_FACILITATOR_MEMBER_ID || undefined,
+    trafficWarnRemainingBytes: numericEnv(process.env.CANTON_X402_TRAFFIC_WARN_REMAINING_MB, 0.5) * 1_000_000,
     synchronizerId: required("CANTON_SYNCHRONIZER_ID"),
     scanUrl: required("CANTON_SCAN_URL"),
     scanFallbackUrls: (process.env.CANTON_SCAN_FALLBACK_URLS ?? "")
@@ -1321,6 +1390,9 @@ export function loadConfig(): FacilitatorConfig {
     })(),
     tfMaxExecuteBeforeSeconds: (() => {
       const raw = Number(process.env.CANTON_X402_TF_MAX_EXECUTE_BEFORE_S);
+      if (raw > 3600) {
+        throw new Error(`CANTON_X402_TF_MAX_EXECUTE_BEFORE_S must be at most 3600 (got "${raw}")`);
+      }
       return Number.isFinite(raw) && raw > 0 ? Math.trunc(raw) : 600;
     })(),
     settleRateMaxPerPayer: numericEnv(
@@ -1367,6 +1439,20 @@ export function loadConfig(): FacilitatorConfig {
       const raw = Number(process.env.CANTON_X402_SETTLE_BREAKER_MIN_SAMPLES);
       return Number.isFinite(raw) && raw >= 1 ? raw : 10;
     })(),
+    completionWaitMs: boundedIntEnv(
+      "CANTON_X402_COMPLETION_WAIT_MS",
+      process.env.CANTON_X402_COMPLETION_WAIT_MS,
+      40000,
+      31000,
+      45000
+    ),
+    settleDeadlineMs: boundedIntEnv(
+      "CANTON_X402_SETTLE_DEADLINE_MS",
+      process.env.CANTON_X402_SETTLE_DEADLINE_MS,
+      55000,
+      31000,
+      60000
+    ),
     topologyReaderUrl: (() => {
       const list = (process.env.CANTON_X402_TOPOLOGY_READER_URL ?? "")
         .split(",")
@@ -1428,6 +1514,10 @@ export function loadConfig(): FacilitatorConfig {
     ),
     walletOnboardBlockGithubActions:
       process.env.CANTON_X402_WALLET_ONBOARD_BLOCK_GITHUB_ACTIONS === "true",
+    walletOnboardPause: parseOnboardPause(
+      process.env.CANTON_X402_WALLET_ONBOARD_PAUSED_FROM,
+      process.env.CANTON_X402_WALLET_ONBOARD_PAUSED_UNTIL
+    ),
     walletOnboardDailyMaxTrusted: numericEnv(
       process.env.CANTON_X402_WALLET_ONBOARD_DAILY_MAX_TRUSTED,
       Math.floor(numericEnv(process.env.CANTON_X402_WALLET_ONBOARD_DAILY_MAX, 200) * 0.75)
@@ -1475,6 +1565,14 @@ export function loadConfig(): FacilitatorConfig {
     walletSubmitRateMaxGlobal: numericEnv(
       process.env.CANTON_X402_WALLET_SUBMIT_RATE_MAX_GLOBAL,
       20
+    ),
+    walletSubmitRateMaxAnonymous: optionalPositiveIntEnv(
+      "CANTON_X402_WALLET_SUBMIT_RATE_MAX_ANONYMOUS",
+      process.env.CANTON_X402_WALLET_SUBMIT_RATE_MAX_ANONYMOUS
+    ),
+    walletSubmitRateMaxPerTrustedKey: optionalPositiveIntEnv(
+      "CANTON_X402_WALLET_SUBMIT_RATE_MAX_PER_TRUSTED_KEY",
+      process.env.CANTON_X402_WALLET_SUBMIT_RATE_MAX_PER_TRUSTED_KEY
     ),
     walletPayPrepareRateMaxPerKey: numericEnv(process.env.CANTON_X402_WALLET_PAY_PREPARE_RATE_MAX, 60),
     walletPayPrepareRateMaxPerIp: numericEnv(process.env.CANTON_X402_WALLET_PAY_PREPARE_RATE_MAX_PER_IP, 120),

@@ -304,6 +304,104 @@ describe("GET /discovery/resources", () => {
   });
 });
 
+describe("GET /discovery/search", () => {
+  const entry = (
+    resource: string,
+    metadata: Record<string, unknown>,
+    accept: Record<string, unknown> = {}
+  ) => ({ resource, type: "http", accepts: [{ ...SAMPLE_RESOURCE.accepts[0], ...accept }], metadata });
+  const CATALOGUE = [
+    entry("https://api.example.com/news", { title: "News feed", description: "Public news", tags: ["news", "data"] }),
+    entry("https://markets.example.com/tickers", { title: "Spot tickers", description: "Canton market prices", tags: ["markets", "data"] }),
+    entry("https://chat.example.com/v1/completions", { title: "Chat completions", description: "AI chat", tags: ["ai", "llm"] }),
+    entry(
+      "https://lend.example.com/rates",
+      { title: "Lending markets", description: "Rates and utilisation", tags: ["defi", "data"] },
+      { payTo: "lender::1220aa", network: "canton:devnet" }
+    ),
+  ];
+  const search = async (qs: string, resources: FacilitatorConfig["discoveryResources"] = CATALOGUE) => {
+    const app = Fastify();
+    await registerDiscoveryResourcesRoute(app, dummyConfig({ discoveryResources: resources }));
+    const r = await app.inject({ method: "GET", url: `/discovery/search?${qs}` });
+    await app.close();
+    return r;
+  };
+  const urls = async (qs: string) =>
+    ((await search(qs)).json() as { resources: Array<{ resource: string }> }).resources.map((r) => r.resource);
+
+  it("answers 400 when query is missing or blank", async () => {
+    for (const qs of ["", "type=http", "query=", "query=%20%20", "query=a&query=b"]) {
+      const r = await search(qs);
+      expect(r.statusCode, qs).toBe(400);
+      expect(r.json()).toEqual({ error: "query parameter is required" });
+    }
+  });
+
+  it("ranks by the number of query terms matched, keeps catalogue order on ties, leaves out the rest", async () => {
+    expect(await urls("query=Canton%20market%20data")).toEqual([
+      "https://markets.example.com/tickers",
+      "https://lend.example.com/rates",
+      "https://api.example.com/news",
+    ]);
+    expect(await urls("query=data")).toEqual([
+      "https://api.example.com/news",
+      "https://markets.example.com/tickers",
+      "https://lend.example.com/rates",
+    ]);
+    const none = await search("query=weather");
+    expect(none.statusCode).toBe(200);
+    expect(none.json()).toMatchObject({ resources: [], partialResults: false });
+  });
+
+  it("matches case-insensitively in the URL, title, description and tags, and nowhere else", async () => {
+    const hits = async (metadata: Record<string, unknown>, resource = "https://x.example.com/a") =>
+      ((await search("query=WEATHER", [entry(resource, metadata)])).json() as { resources: unknown[] }).resources
+        .length;
+    expect(await hits({}, "https://x.example.com/Weather")).toBe(1);
+    expect(await hits({ title: "Weather now" })).toBe(1);
+    expect(await hits({ description: "hourly weather" })).toBe(1);
+    expect(await hits({ tags: ["Weather"] })).toBe(1);
+    expect(await hits({ example: "weather", method: "weather" })).toBe(0);
+  });
+
+  it("applies the list filters: type, payTo, scheme, network and extensions", async () => {
+    expect(await urls(`query=data&payTo=${encodeURIComponent("lender::1220aa")}`)).toEqual([
+      "https://lend.example.com/rates",
+    ]);
+    expect(await urls("query=data&network=canton:devnet")).toEqual(["https://lend.example.com/rates"]);
+    expect(await urls("query=data&network=canton:mainnet&scheme=exact&type=http")).toEqual([
+      "https://api.example.com/news",
+      "https://markets.example.com/tickers",
+    ]);
+    expect(await urls("query=data&scheme=upto")).toEqual([]);
+    expect(await urls("query=data&type=mcp")).toEqual([]);
+    expect(await urls("query=data&extensions=bazaar")).toEqual([]);
+  });
+
+  it("caps the advisory limit and flags results it truncated", async () => {
+    expect((await search("query=data&limit=2")).json()).toEqual({
+      x402Version: 2,
+      resources: [CATALOGUE[0], CATALOGUE[1]],
+      partialResults: true,
+      pagination: { limit: 2, cursor: null },
+    });
+    const all = (await search("query=data&limit=500")).json();
+    expect(all).toMatchObject({ partialResults: false, pagination: { limit: 100, cursor: null } });
+    expect(all.resources).toHaveLength(3);
+  });
+
+  it("returns items exactly as /discovery/resources lists them", async () => {
+    const app = Fastify();
+    await registerDiscoveryResourcesRoute(app, dummyConfig({ discoveryResources: CATALOGUE }));
+    const list = (await app.inject({ method: "GET", url: "/discovery/resources" })).json();
+    const found = (await app.inject({ method: "GET", url: "/discovery/search?query=example" })).json();
+    expect(found.x402Version).toBe(list.x402Version);
+    expect(found.resources).toEqual(list.items);
+    await app.close();
+  });
+});
+
 describe("parseDiscoveryResources", () => {
   it("returns [] for unset or blank", () => {
     expect(parseDiscoveryResources(undefined)).toEqual([]);

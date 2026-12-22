@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { loadConfig, parseTrustProxy } from "./config.js";
+import { loadConfig, parseOnboardPause, parseTrustProxy } from "./config.js";
 
 /**
  * Config defaults matter for first-run UX — if a fresh dev sets
@@ -47,6 +47,7 @@ const OPTIONAL = [
   "CANTON_X402_MARKER_ENABLED",
   "CANTON_X402_MARKER_BENEFICIARY",
   "CANTON_FACILITATOR_MEMBER_ID",
+  "CANTON_X402_TRAFFIC_WARN_REMAINING_MB",
   "CANTON_X402_ACCEPTED_FEE_PAYERS",
   "CANTON_SECONDARY_PARTICIPANT_URL",
   "CANTON_SECONDARY_USER_ID",
@@ -67,6 +68,11 @@ const OPTIONAL = [
   "CANTON_SECONDARY_GRANT_PARTY_RIGHTS",
   "CANTON_X402_SETTLE_ANSWERS",
   "CANTON_X402_SETTLE_DISPATCH_MARK",
+  "CANTON_X402_COMPLETION_WAIT_MS",
+  "CANTON_X402_SETTLE_DEADLINE_MS",
+  "CANTON_X402_TF_MAX_EXECUTE_BEFORE_S",
+  "CANTON_X402_WALLET_SUBMIT_RATE_MAX_ANONYMOUS",
+  "CANTON_X402_WALLET_SUBMIT_RATE_MAX_PER_TRUSTED_KEY",
 ] as const;
 
 describe("loadConfig", () => {
@@ -96,12 +102,65 @@ describe("loadConfig", () => {
     process.env.DATABASE_URL = "postgres://x:x@localhost/x";
   }
 
+  it("reads the anonymous submit share and the per-key minute strictly: a typo stops the start, not a wider cap", () => {
+    minimal();
+    expect(loadConfig()).toMatchObject({ walletSubmitRateMaxAnonymous: undefined, walletSubmitRateMaxPerTrustedKey: undefined });
+    process.env.CANTON_X402_WALLET_SUBMIT_RATE_MAX_ANONYMOUS = "15";
+    process.env.CANTON_X402_WALLET_SUBMIT_RATE_MAX_PER_TRUSTED_KEY = " ";
+    expect(loadConfig()).toMatchObject({ walletSubmitRateMaxAnonymous: 15, walletSubmitRateMaxPerTrustedKey: undefined });
+    for (const bad of ["0", "-1", "1.5", "15x"]) {
+      process.env.CANTON_X402_WALLET_SUBMIT_RATE_MAX_PER_TRUSTED_KEY = bad;
+      expect(() => loadConfig(), bad).toThrow(/CANTON_X402_WALLET_SUBMIT_RATE_MAX_PER_TRUSTED_KEY must be a positive integer/);
+    }
+  });
+
   it("refuses to start markers without an explicit member id (guessing it silently skipped every round)", () => {
     minimal();
     process.env.CANTON_X402_MARKER_ENABLED = "true";
     expect(() => loadConfig()).toThrow(/CANTON_FACILITATOR_MEMBER_ID/);
     process.env.CANTON_FACILITATOR_MEMBER_ID = "PAR::ftp-validator-2::1220da86";
     expect(loadConfig().facilitatorMemberId).toBe("PAR::ftp-validator-2::1220da86");
+  });
+
+  it("the traffic warning floor is CANTON_X402_TRAFFIC_WARN_REMAINING_MB in bytes, default 0.5 MB", () => {
+    minimal();
+    expect(loadConfig().trafficWarnRemainingBytes).toBe(500_000);
+    process.env.CANTON_X402_TRAFFIC_WARN_REMAINING_MB = "12.5";
+    expect(loadConfig().trafficWarnRemainingBytes).toBe(12_500_000);
+    for (const fallback of ["", " ", "-1", "abc"]) {
+      process.env.CANTON_X402_TRAFFIC_WARN_REMAINING_MB = fallback;
+      expect(loadConfig().trafficWarnRemainingBytes, fallback).toBe(500_000);
+    }
+  });
+
+  it("the completion wait and the settle deadline have defaults, and a value out of range stops the start", () => {
+    minimal();
+    expect(loadConfig()).toMatchObject({ completionWaitMs: 40000, settleDeadlineMs: 55000 });
+    process.env.CANTON_X402_COMPLETION_WAIT_MS = "31000";
+    process.env.CANTON_X402_SETTLE_DEADLINE_MS = "60000";
+    expect(loadConfig()).toMatchObject({ completionWaitMs: 31000, settleDeadlineMs: 60000 });
+    process.env.CANTON_X402_COMPLETION_WAIT_MS = " ";
+    expect(loadConfig().completionWaitMs).toBe(40000);
+    for (const bad of ["30999", "45001", "40000.5", "abc", "-1"]) {
+      process.env.CANTON_X402_COMPLETION_WAIT_MS = bad;
+      expect(() => loadConfig(), bad).toThrow(/CANTON_X402_COMPLETION_WAIT_MS must be an integer from 31000 to 45000/);
+    }
+    process.env.CANTON_X402_COMPLETION_WAIT_MS = "";
+    for (const bad of ["30000", "60001", "x"]) {
+      process.env.CANTON_X402_SETTLE_DEADLINE_MS = bad;
+      expect(() => loadConfig(), bad).toThrow(/CANTON_X402_SETTLE_DEADLINE_MS must be an integer from 31000 to 60000/);
+    }
+  });
+
+  it("the executeBefore ceiling stays within the 24 h a tombstone is kept", () => {
+    minimal();
+    expect(loadConfig().tfMaxExecuteBeforeSeconds).toBe(600);
+    process.env.CANTON_X402_TF_MAX_EXECUTE_BEFORE_S = "3600";
+    expect(loadConfig().tfMaxExecuteBeforeSeconds).toBe(3600);
+    process.env.CANTON_X402_TF_MAX_EXECUTE_BEFORE_S = "3601";
+    expect(() => loadConfig()).toThrow(/CANTON_X402_TF_MAX_EXECUTE_BEFORE_S must be at most 3600/);
+    process.env.CANTON_X402_TF_MAX_EXECUTE_BEFORE_S = "abc";
+    expect(loadConfig().tfMaxExecuteBeforeSeconds).toBe(600);
   });
 
   it("settle answers: spec by default with the mark enforced; legacy keeps the mark off", () => {
@@ -1460,3 +1519,28 @@ describe("relay and Scan budgets: defaults, blank lines, explicit 0", () => {
     expect(c.walletPayPrepareRateMaxPerIp).toBe(120);
   });
 });
+
+describe("onboarding pause window (CANTON_X402_WALLET_ONBOARD_PAUSED_FROM / _UNTIL)", () => {
+  it("is off when neither is set, and reads both times with any zone", () => {
+    expect(parseOnboardPause(undefined, undefined)).toBeUndefined();
+    expect(parseOnboardPause("", "  ")).toBeUndefined();
+    expect(parseOnboardPause("2026-12-11T14:00:00Z", "2026-12-12T15:00:00Z")).toEqual({
+      fromMs: Date.parse("2026-12-11T14:00:00Z"),
+      untilMs: Date.parse("2026-12-12T15:00:00Z"),
+    });
+    expect(parseOnboardPause("2026-12-11T09:00:00-05:00", "2026-12-12T10:00-05:00")).toEqual({
+      fromMs: Date.parse("2026-12-11T14:00:00Z"),
+      untilMs: Date.parse("2026-12-12T15:00:00Z"),
+    });
+  });
+
+  it("refuses to start on half a window, a time without a zone, a malformed time or UNTIL not after FROM", () => {
+    expect(() => parseOnboardPause("2026-12-11T14:00:00Z", undefined)).toThrow(/set together/);
+    expect(() => parseOnboardPause(undefined, "2026-12-12T15:00:00Z")).toThrow(/set together/);
+    expect(() => parseOnboardPause("2026-12-11T14:00:00", "2026-12-12T15:00:00Z")).toThrow(/FROM is not an ISO 8601 time with a zone/);
+    expect(() => parseOnboardPause("2026-12-11 14:00Z", "2026-12-12T15:00:00Z")).toThrow(/FROM is not an ISO 8601/);
+    expect(() => parseOnboardPause("2026-12-11T14:00:00Z", "2026-13-40T15:00:00Z")).toThrow(/UNTIL is not an ISO 8601/);
+    expect(() => parseOnboardPause("2026-12-12T15:00:00Z", "2026-12-12T15:00:00Z")).toThrow(/not after/);
+  });
+});
+

@@ -61,6 +61,12 @@ export const TC_INDEX_CATCHUP_READS = 5;
 export const TC_INDEX_DEADLINE_MS = 5_000;
 /** How long an index waits after a read for it failed. */
 export const TC_INDEX_RETRY_MS = 60_000;
+/** An index that starts at a participant's pruned offset makes no tie for a settlement recorded
+ *  within this time after the first record it reads. A fill from before the offset is not on the
+ *  ledger as one of the party's contracts, so one the venue had not settled yet could take the tie
+ *  of a later fill with the same terms. The longest lag between a fill and its settlement on
+ *  record is two days. */
+export const TC_INDEX_PRUNED_QUARANTINE_MS = 7 * 24 * 60 * 60 * 1000;
 
 /** An order's pool and input, one spelling per amount. */
 const orderTerms = (ammId: string, sellId: string, sellAmount: string): string =>
@@ -113,6 +119,10 @@ export class TcFillIndex {
   usedAt = 0;
   /** After a failed read, no read for it before this time (ms). */
   retryAt = 0;
+  /** Settlements recorded before this time (ms) take no tie: see TC_INDEX_PRUNED_QUARANTINE_MS. */
+  tieAfterMs = 0;
+  /** Set by `seed`: the quarantine starts at the record time of the next record applied. */
+  private quarantinePendingMs: number | undefined;
   /** A request is reading the party's history for it; another one does not. */
   catchingUp = false;
   /** The party's Tradecraft allocations not replaced yet. */
@@ -151,6 +161,41 @@ export class TcFillIndex {
     if (upTo > this.builtTo) this.builtTo = upTo;
   }
 
+  /** The participant keeps no records at or below `offset`: it pruned them. An index behind that
+   *  starts again there, empty, as for a party whose history here starts later. What it held could
+   *  not be extended without a gap, and ties at or below the offset cannot be told. */
+  startAt(offset: number): boolean {
+    if (offset <= this.builtTo) return false;
+    this.allocations.clear();
+    this.orders.clear();
+    this.open.clear();
+    this.openCount = 0;
+    this.ties.clear();
+    this.builtTo = offset;
+    this.forgotTo = offset;
+    this.tieAfterMs = 0;
+    this.quarantinePendingMs = undefined;
+    return true;
+  }
+
+  /** What the party held at the offset the index (re)started at: its Tradecraft allocations and open
+   *  orders, read from the ACS there. Without them the first settlement after a pruned offset stops
+   *  the index, since the allocation it replaces was created before. Fills the venue had not settled
+   *  by then are not held as the party's contracts, so ties stay off for `quarantineMs` of record
+   *  time (TC_INDEX_PRUNED_QUARANTINE_MS). */
+  seed(held: readonly TcUpdate[], quarantineMs = TC_INDEX_PRUNED_QUARANTINE_MS): void {
+    if (this.broken !== undefined) return;
+    for (const u of held) {
+      for (const c of u.allocations) this.allocations.add(c.allocationCid);
+      for (const o of u.orders) {
+        if (o.kind === "created" && o.ammId !== undefined && o.sell) {
+          this.orders.set(o.orderCid, orderTerms(o.ammId, o.sell.instrument.id, o.sell.amount));
+        }
+      }
+    }
+    this.quarantinePendingMs = quarantineMs;
+  }
+
   /** The order the trade settled at this offset settles, when the index tied it. */
   orderCidOf(offset: number, trade: string | undefined): string | undefined {
     return trade === undefined ? undefined : this.ties.get(tieKey(offset, trade));
@@ -167,6 +212,13 @@ export class TcFillIndex {
   }
 
   private applyOne(u: TcUpdate): void {
+    if (this.quarantinePendingMs !== undefined && u.recordTime !== undefined) {
+      const at = Date.parse(u.recordTime);
+      if (Number.isFinite(at)) {
+        this.tieAfterMs = at + this.quarantinePendingMs;
+        this.quarantinePendingMs = undefined;
+      }
+    }
     if ((u.anomalies?.length ?? 0) > 0) return this.stop(`offset ${u.offset}: a record of the party's the relay could not read`);
     for (const c of u.allocations) this.allocations.add(c.allocationCid);
     for (const c of u.allocations) {
@@ -198,7 +250,7 @@ export class TcFillIndex {
         pool = { orderCids: [], uncertain: false };
         this.open.set(key, pool);
       }
-      if (trades.length === 1 && pool.orderCids.length === 1 && own === 0 && !pool.uncertain) {
+      if (trades.length === 1 && pool.orderCids.length === 1 && own === 0 && !pool.uncertain && this.mayTie(u)) {
         this.tie(u.offset, trades[0]!, pool.orderCids[0]!);
       } else {
         pool.uncertain = true;
@@ -228,6 +280,20 @@ export class TcFillIndex {
     }
     for (const key of settled.keys()) if (this.open.get(key)?.orderCids.length === 0) this.open.delete(key);
     if (this.orders.size + this.openCount > this.limits.maxOpen) this.stop("more open orders and unsettled fills than an index keeps");
+  }
+
+  /** True when a settlement in `updates` falls in the quarantine after a seeded start: its order id
+   *  is held back, so the page cannot carry every order id. */
+  holdsBackTies(updates: readonly TcUpdate[]): boolean {
+    return updates.some((u) => u.allocations.some((c) => c.legs.length > 0) && !this.mayTie(u));
+  }
+
+  /** False inside the quarantine after a seeded start, and for a record without a readable time then. */
+  private mayTie(u: TcUpdate): boolean {
+    if (this.quarantinePendingMs !== undefined) return false;
+    if (this.tieAfterMs === 0) return true;
+    const at = u.recordTime !== undefined ? Date.parse(u.recordTime) : NaN;
+    return Number.isFinite(at) && at >= this.tieAfterMs;
   }
 
   private tie(offset: number, trade: string, orderCid: string): void {
@@ -318,16 +384,20 @@ export class TcFillIndexes {
 
 /** What `tagFromFillIndex` reads with, and where it reports. */
 export interface FillIndexIo {
-  /** The party's records in (beginExclusive, endInclusive], at most `limit` rows. */
+  /** The party's records in (beginExclusive, endInclusive], at most `limit` rows. `from` is where
+   *  the read really began when the participant pruned past `beginExclusive`. */
   read: (
     beginExclusive: number,
     endInclusive: number,
     limit: number
-  ) => Promise<{ transactions: readonly LedgerTransaction[]; rows: number; lastOffset?: number | undefined }>;
+  ) => Promise<{ transactions: readonly LedgerTransaction[]; rows: number; lastOffset?: number | undefined; from?: number | undefined }>;
   /** The participant's ledger end, read now. */
   ledgerEnd: () => Promise<number>;
   /** One more read on the caller's budget; false = refused. */
   allowRead: () => boolean;
+  /** The party's Tradecraft contracts held at `offset` (the ACS there), summarized; undefined when
+   *  they cannot all be read. Used once when the index starts at a participant's pruned offset. */
+  heldAt?: (offset: number) => Promise<readonly TcUpdate[] | undefined>;
   warn: (detail: Record<string, unknown>, message: string) => void;
 }
 
@@ -361,10 +431,18 @@ export async function tagFromFillIndex(
     try {
       for (let reads = 0; idx.builtTo < page.after && reads < TC_INDEX_CATCHUP_READS; reads++) {
         if (Date.now() < idx.retryAt || Date.now() - started > TC_INDEX_DEADLINE_MS || !io.allowRead()) break;
-        const from = idx.builtTo;
-        const back = await io.read(from, page.after, TC_UPDATES_MAX_LIMIT);
+        const back = await io.read(idx.builtTo, page.after, TC_UPDATES_MAX_LIMIT);
+        if (back.from !== undefined && idx.startAt(back.from) && io.heldAt) {
+          // A failed seed leaves the index as before: it stops at the first settlement of an
+          // allocation from before the offset, and a later index tries again.
+          const held = await io.heldAt(back.from).catch((err: unknown) => {
+            io.warn({ err: err instanceof Error ? err.message : String(err) }, "could not read what the party held at the pruned offset");
+            return undefined;
+          });
+          if (held !== undefined) idx.seed(held);
+        }
         const upTo = back.rows < TC_UPDATES_MAX_LIMIT ? page.after : back.lastOffset;
-        if (upTo === undefined || upTo <= from) break;
+        if (upTo === undefined || upTo <= idx.builtTo) break;
         idx.apply(await summarizeTradecraftPage(key.party, back.transactions), upTo);
         if (idx.broken !== undefined) break;
       }
@@ -382,7 +460,7 @@ export async function tagFromFillIndex(
     return !trades;
   }
   if (!trades) return true;
-  if (idx.builtTo < page.next || page.after < idx.forgotTo) return false;
+  if (idx.builtTo < page.next || page.after < idx.forgotTo || idx.holdsBackTies(page.updates)) return false;
   for (const u of page.updates) {
     for (const c of u.allocations) {
       for (const l of c.legs) {

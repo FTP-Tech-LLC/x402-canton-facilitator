@@ -198,16 +198,16 @@ export function createSlidingWindowLimiter(
     // recording into ANY of them — a rejected attempt must leave every bucket
     // untouched so it cannot push any window forward.
     const buckets: number[][] = [];
+    const fresh: string[] = [];
     const seen = new Set<string>();
     for (const { key, max } of entries) {
       if (max <= 0) continue; // this key is not capped → skip its bucket
       if (seen.has(key)) continue; // de-dup: never count one key twice
       seen.add(key);
-      let arr = perKey.get(key);
+      const arr = perKey.get(key);
       if (!arr) {
-        if (!record) continue; // no bucket yet: room, and nothing to create
-        arr = [];
-        perKey.set(key, arr);
+        fresh.push(key); // no bucket yet: room, created below once every key has it
+        continue;
       }
       prune(arr, now);
       if (arr.length >= max) return false; // this key is over its own cap
@@ -218,11 +218,7 @@ export function createSlidingWindowLimiter(
     // Global + every per-key bucket has room — record the hit.
     if (globalInPlay) globalHits.push(now);
     for (const arr of buckets) arr.push(now);
-    // Buckets created above always receive a push, so they are non-empty on
-    // return; freshly-created-but-unpushed buckets cannot occur here (we return
-    // before creating later buckets if an earlier key is over cap, and any
-    // bucket that was created and then left empty is reclaimed by the next
-    // per-window sweep).
+    for (const key of fresh) perKey.set(key, [now]);
     return true;
   };
 

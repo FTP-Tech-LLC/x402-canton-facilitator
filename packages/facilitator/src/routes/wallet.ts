@@ -20,6 +20,7 @@ import type {
   DisclosedContract,
   InteractivePrepareBody,
   InteractiveExecuteBody,
+  LedgerTransaction,
 } from "@ftptech/x402-canton-ledger";
 import {
   MAX_TRANSFER_INPUTS_AMULET,
@@ -28,6 +29,7 @@ import {
   MAX_TRANSFER_INPUTS_REGISTRY,
   isAcsLimitExceeded,
   queryActiveContractsBounded,
+  inspectPreparedTransaction,
 } from "@ftptech/x402-canton-ledger";
 import { createHash, createPublicKey, randomUUID, verify as cryptoVerify } from "node:crypto";
 import {
@@ -37,10 +39,13 @@ import {
   provesNothingCommitted,
   type CircuitBreakerConfig,
 } from "../rate-limit.js";
-import { clientIp, hasTrustedKey, ipBucket, timingSafeEqualStr } from "./common.js";
+import type { InlineSettleStore } from "../db/inline-settle-store.js";
+import { clientIp, hasTrustedKey, ipBucket, timingSafeEqualStr, trustedKeyIndex } from "./common.js";
 import { createGithubActionsBlock, type IpRangeBlock } from "../github-actions-block.js";
 import {
+  TC_UPDATES_MAX_LIMIT,
   parseTradecraftUpdatesQuery,
+  prunedOffsetOf,
   summarizeTradecraftPage,
   tradecraftReadIds,
   tradecraftUpdatesFilter,
@@ -49,6 +54,7 @@ import { TcFillIndexes, tagFromFillIndex } from "./tradecraft-fill-index.js";
 import { FaucetService, FaucetPreSubmitError, type FaucetSubmit } from "../canton/faucet.js";
 import { UnfundedFeePartyError } from "../canton/preapproval.js";
 import { SubmissionOutcomeUnknownError } from "../canton/transfer-factory.js";
+import { completionWaitOf, isFinalRejection } from "../canton/ledger-errors.js";
 import type { FaucetClaimStore } from "../db/faucet-store.js";
 import type { FacilitatorMetrics } from "../metrics.js";
 import type { ReadProofGuard } from "./read-proof.js";
@@ -138,6 +144,12 @@ export interface WalletRelayServices {
    *  Global Synchronizer traffic on caller bytes. Callers without a trusted
    *  key may use three quarters of it. `<= 0` or absent disables. */
   submitRateMaxGlobal?: number;
+  /** What callers without a trusted key may take of the global together, instead of three
+   *  quarters of it (config.walletSubmitRateMaxAnonymous). Absent: three quarters. */
+  submitRateMaxAnonymous?: number | undefined;
+  /** Submissions per minute for one trusted key inside the global
+   *  (config.walletSubmitRateMaxPerTrustedKey). Absent: only the global. */
+  submitRateMaxPerTrustedKey?: number | undefined;
   /** Traffic breaker for the same two routes, the /settle pattern. Absent (or
    *  threshold `<= 0`) means no breaker. */
   submitBreaker?: CircuitBreakerConfig;
@@ -168,6 +180,8 @@ export interface WalletRelayServices {
   /** The range block itself, injected by tests; otherwise built from
    *  `onboardBlockGithubActions`. */
   onboardIpBlock?: IpRangeBlock;
+  /** onboard/finalize answers 503 onboarding_paused inside this window, a network topology freeze (config.walletOnboardPause). */
+  onboardPause?: { fromMs: number; untilMs: number } | undefined;
   /** Per-caller cap on onboard/prepare and onboard/finalize per minute, each.
    *  Absent: `submitRateMaxPerKey`, as before. `<= 0` disables. */
   onboardRateMaxPerIp?: number;
@@ -246,6 +260,22 @@ export interface WalletRelayServices {
   /** Relay's ledger user (validator m2m). Granted CanActAs on each onboarded
    * agent party so the relay can PREPARE (never sign) for it. */
   userId: string;
+  /** The record /settle keeps per signed transaction (routes/settle.ts). The
+   *  relay reads and writes the same record: it does not execute bytes /settle
+   *  refused for good or is relaying, and /settle sees what it executed.
+   *  Absent: no record, as before. */
+  inlineSettles?:
+    | Pick<InlineSettleStore, "getRecord" | "recordDispatched" | "recordSettled" | "clearDispatched">
+    | undefined;
+  /** Mark mode of that record, as on /settle. Absent: off. */
+  settleDispatchMark?: "off" | "observe" | "enforce" | undefined;
+  /** A party's published signing keys (DER SPKI), as /settle's payer proof
+   *  reads them. The record is kept only for a transfer whose one signature
+   *  covers the hash the relay computed; absent, no record is kept. */
+  signerKeys?: ((party: string) => Promise<Buffer[]>) | undefined;
+  /** Remember keys that verified a relay transfer, so a reader outage serves
+   *  them as last known (canton/last-known-keys.ts). */
+  rememberSignerKeys?: ((party: string, keys: Buffer[]) => void) | undefined;
   /** Which of our participants hosts a party, with our ledger user there
    *  (participant-router.ts). Absent — tests, or a single participant — means
    *  every call goes to `client` as `userId`, exactly as before. */
@@ -512,6 +542,9 @@ function positiveDecimal(amount: string): boolean {
  */
 const FAUCET_PARTY_RE = /^[A-Za-z0-9:_-]+::[0-9a-f]{8,}$/;
 
+/** A Canton party id runs to 255 chars; a longer one is refused before it keys a budget or a log line. */
+const MAX_PARTY_CHARS = 255;
+
 /**
  * First command whose choice is not allowed, or undefined if every command
  * passes.
@@ -568,6 +601,110 @@ export function deniedChoice(
   return undefined;
 }
 
+/** The same bytes in standard padded base64, or null when `s` is not base64
+ *  (standard or URL-safe, padding optional). The participant is sent exactly
+ *  the bytes the relay read. */
+export function canonicalBase64(s: unknown): string | null {
+  if (typeof s !== "string" || s.length === 0) return null;
+  if (!/^[A-Za-z0-9+/_-]*={0,2}$/.test(s)) return null;
+  const std = s.replace(/-/g, "+").replace(/_/g, "/").replace(/=+$/, "");
+  if (std.length % 4 === 1) return null;
+  return Buffer.from(std, "base64").toString("base64");
+}
+
+/** How the settle record applies to these bytes: `key` for a transfer, with
+ *  the hash the relay computed and the party that must have signed it;
+ *  `none` for any other root; `unreadable` when the bytes do not decode, the
+ *  tree is ambiguous or the hash is past the hashing budget. */
+export type RelaySettleKey =
+  | { kind: "key"; key: string; actAs: string[] }
+  | { kind: "none" }
+  | { kind: "unreadable" };
+
+export async function relaySettleKey(preparedTransaction: string): Promise<RelaySettleKey> {
+  let inspection: ReturnType<typeof inspectPreparedTransaction>;
+  try {
+    inspection = inspectPreparedTransaction(preparedTransaction);
+  } catch {
+    return { kind: "unreadable" };
+  }
+  if (!inspection.roots.some((r) => r.kind === "exercise" && r.choiceId === "TransferFactory_Transfer")) {
+    return { kind: "none" };
+  }
+  try {
+    return { kind: "key", key: await inspection.signedHashHex(RELAY_MAX_HASH_STEPS), actAs: inspection.actAs };
+  } catch {
+    return { kind: "unreadable" };
+  }
+}
+
+/** A self-preapproval and nothing else: one root, the Amulet
+ *  AmuletRules_CreateTransferPreapproval or a registry TransferPreapproval create. */
+export function isSelfPreapprovalRoots(roots: ReturnType<typeof inspectPreparedTransaction>["roots"]): boolean {
+  const [root] = roots;
+  if (roots.length !== 1 || !root) return false;
+  return (
+    (root.kind === "exercise" && root.choiceId === "AmuletRules_CreateTransferPreapproval") ||
+    (root.kind === "create" && root.templateEntity === "TransferPreapproval")
+  );
+}
+
+const ED25519_SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
+
+/** Hashing budget for a transaction the relay binds to its signature. Canton
+ *  caps a transaction at 256 nodes and an input costs about 200 steps, so no
+ *  transaction the participant accepts comes near; crafted bytes stop here. */
+export const RELAY_MAX_HASH_STEPS = 64_000;
+
+/** Body limit of the two routes that execute signed bytes: the largest real
+ *  transaction is about 130 KB, a full 256-node one stays well under this. */
+export const RELAY_EXECUTE_BODY_LIMIT = 4 * 1024 * 1024;
+
+/**
+ * Whether `partySignatures` is one signature by `signer` over `hashHex`, the
+ * hash the relay computed. The participant checks the signature against its
+ * own hash of the same bytes, so a signature that covers ours means both read
+ * the same transaction: an encoding the two read differently fails here.
+ */
+export async function signatureCovers(
+  hashHex: string,
+  partySignatures: unknown,
+  signer: string,
+  keysOf: (party: string) => Promise<Buffer[]>,
+  onVerified?: (party: string, keys: Buffer[]) => void
+): Promise<"ok" | "mismatch" | "keys_unavailable"> {
+  const entries = (partySignatures as { signatures?: unknown } | null)?.signatures;
+  if (!Array.isArray(entries) || entries.length !== 1) return "mismatch";
+  const entry = entries[0] as { party?: unknown; signatures?: unknown } | null;
+  if (entry?.party !== signer || !Array.isArray(entry.signatures) || entry.signatures.length !== 1) return "mismatch";
+  const b64 = (entry.signatures[0] as { signature?: unknown } | null)?.signature;
+  if (typeof b64 !== "string") return "mismatch";
+  const signature = Buffer.from(b64, "base64");
+  if (signature.length !== 64) return "mismatch";
+  let keys: Buffer[];
+  try {
+    keys = await keysOf(signer);
+  } catch (err) {
+    // Only an outage is worth a retry; a party with no key never verifies.
+    return (err as { reason?: unknown } | null)?.reason === "unavailable" ? "keys_unavailable" : "mismatch";
+  }
+  const message = Buffer.from(hashHex, "hex");
+  for (const der of keys) {
+    if (der.length !== ED25519_SPKI_PREFIX.length + 32 || !der.subarray(0, ED25519_SPKI_PREFIX.length).equals(ED25519_SPKI_PREFIX)) {
+      continue;
+    }
+    try {
+      if (cryptoVerify(null, message, createPublicKey({ key: der, format: "der", type: "spki" }), signature)) {
+        onVerified?.(signer, keys);
+        return "ok";
+      }
+    } catch {
+      /* next key */
+    }
+  }
+  return "mismatch";
+}
+
 export async function registerWalletRoutes(
   app: FastifyInstance,
   svc: WalletRelayServices
@@ -606,6 +743,22 @@ export async function registerWalletRoutes(
       error:
         "new wallets cannot be created from this network: it is in the cloud ranges GitHub Actions uses. " +
         "Create the wallet from another network, use the hosted MCP at https://pay.ftptech.xyz/mcp, or ask FTP for an API key",
+    });
+    return true;
+  };
+
+  // A network topology freeze (CANTON_X402_WALLET_ONBOARD_PAUSED_FROM/_UNTIL): no party can be allocated, so
+  // finalize says so plainly instead of failing at the participant. Checked before any limit is charged.
+  // prepare stays open: it allocates nothing, and `import` needs it. Outside the window nothing changes.
+  const refusePaused = (reply: FastifyReply): boolean => {
+    const pause = svc.onboardPause;
+    const now = Date.now();
+    if (!pause || now < pause.fromMs || now >= pause.untilMs) return false;
+    const until = new Date(pause.untilMs).toISOString().replace(".000Z", "Z");
+    reply.header("retry-after", String(Math.ceil((pause.untilMs - now) / 1000)));
+    reply.code(503).send({
+      error: "onboarding_paused",
+      message: `new wallets are paused until ${until} for a Canton network upgrade; retry after that time`,
     });
     return true;
   };
@@ -808,14 +961,80 @@ export async function registerWalletRoutes(
    * makes the outcome recoverable — the caller can look the completion up rather
    * than guess.
    */
-  const outcomeUnknown = (reply: FastifyReply, where: string, submissionId: string) =>
+  const outcomeUnknown = (reply: FastifyReply, where: string, submissionId: string | undefined) =>
     reply.code(503).header("Retry-After", "3").send({
       error: "submission_outcome_unknown",
       where,
-      submissionId,
+      ...(submissionId !== undefined ? { submissionId } : {}),
       detail:
-        "the submission was accepted and may commit; do NOT resubmit — look up this submissionId before retrying",
+        submissionId !== undefined
+          ? "the submission was accepted and may commit; do NOT resubmit — look up this submissionId before retrying"
+          : "the submission was accepted and may commit; do NOT sign a new one — retry this call with the same bytes later",
     });
+
+  /** 429 with nothing submitted: the settle record cannot be read or written.
+   *  A 4xx, so a wallet reads it as refused, not as possibly committed. */
+  const settleStoreUnavailable = (req: FastifyRequest, reply: FastifyReply) => {
+    req.log.error("submit/execute refused: the settle record store failed; nothing submitted");
+    return reply.code(429).header("Retry-After", "3").send({
+      error: "settle_store_unavailable",
+      detail: "nothing was submitted; retry this call later",
+    });
+  };
+
+  /** 503 with nothing submitted: these bytes are already being submitted and
+   *  their outcome is not known yet. A 5xx, so a wallet does not sign anew. */
+  const stillInFlight = (req: FastifyRequest, reply: FastifyReply) => {
+    req.log.warn("submit/execute refused: this transaction is already in flight; nothing submitted");
+    return reply.code(503).header("Retry-After", "3").send({
+      error: "submission_outcome_unknown",
+      where: "submit/execute",
+      detail:
+        "this transaction was already submitted and may commit; do NOT sign a new one — retry this call later",
+    });
+  };
+
+  /** Whether the settle record already answered for these bytes (true: the
+   *  reply is sent, submit nothing). Mirrors /settle's reading: a tombstone
+   *  holds in every mode, an in-flight mark only under enforce. Never returns
+   *  the reply itself: it is thenable, and awaiting it yields undefined. */
+  const answerSettleRecord = async (
+    req: FastifyRequest,
+    reply: FastifyReply,
+    key: string,
+    markMode: "off" | "observe" | "enforce"
+  ): Promise<boolean> => {
+    let record: Awaited<ReturnType<InlineSettleStore["getRecord"]>>;
+    try {
+      record = (await svc.inlineSettles?.getRecord(key)) ?? null;
+    } catch {
+      if (markMode !== "enforce") return false;
+      settleStoreUnavailable(req, reply);
+      return true;
+    }
+    if (!record) return false;
+    if (record.state === "settled") {
+      req.log.info({ updateId: record.updateId }, "submit/execute: already settled, answered from the settle record");
+      reply.send({ updateId: record.updateId });
+      return true;
+    }
+    if (record.state === "rejected") {
+      req.log.info({ errorReason: record.errorReason }, "submit/execute refused: these bytes were refused for good");
+      reply.code(409).send({
+        error: "transaction_refused",
+        detail: "this transaction was refused for good and nothing moved; sign a new one",
+      });
+      return true;
+    }
+    if (markMode === "enforce") {
+      stillInFlight(req, reply);
+      return true;
+    }
+    if (markMode === "observe") {
+      req.log.warn("submit/execute: [observe] this transaction is already in flight; enforce would refuse it");
+    }
+    return false;
+  };
 
   const relayError = async (
     reply: FastifyReply,
@@ -1027,7 +1246,7 @@ export async function registerWalletRoutes(
         }>;
       };
     };
-  }>("/v1/wallet/preapproval/self/commit", async (req, reply) => {
+  }>("/v1/wallet/preapproval/self/commit", { bodyLimit: RELAY_EXECUTE_BODY_LIMIT }, async (req, reply) => {
     if (!authed(req, reply)) return;
     if (!svc.selfPreapproval) {
       return reply.code(503).send({ error: "self-preapproval disabled" });
@@ -1040,6 +1259,10 @@ export async function registerWalletRoutes(
         .code(400)
         .send({ error: "party, preparedTransaction, partySignatures required" });
     }
+    if (party.length > MAX_PARTY_CHARS) {
+      return reply.code(400).send({ error: "party is malformed" });
+    }
+
     // SAME BUDGET AS /submit/execute, because this is the same act.
     //
     // Past this line the relay POSTs /v2/interactive-submission/execute with
@@ -1049,7 +1272,7 @@ export async function registerWalletRoutes(
     // caller could take a prepared transaction from ANY prepare route and loop
     // it through here instead, each call costing a getLedgerEnd, a real
     // participant submission, and (on an accepted submission with no updateId)
-    // a pollCompletionUpdateId that holds a connection open for ~52s.
+    // a pollCompletionUpdateId that holds a connection open for up to ~40s.
     //
     // TWO keys, exactly like /submit/execute, and for the same reason.
     //
@@ -1112,12 +1335,55 @@ export async function registerWalletRoutes(
     // same breaker.
     const giveBack = submitSpend(req, reply, "preapproval/self/commit");
     if (!giveBack) return;
+    // This route commits a self-preapproval. Anything else a party signed,
+    // a payment above all, goes through submit/execute and its settle record.
+    const selfPreapproval = canonicalBase64(preparedTransaction);
+    let inspection: ReturnType<typeof inspectPreparedTransaction> | null = null;
+    try {
+      inspection = selfPreapproval ? inspectPreparedTransaction(selfPreapproval) : null;
+    } catch {
+      inspection = null;
+    }
+    if (!selfPreapproval || !inspection || !isSelfPreapprovalRoots(inspection.roots)) {
+      giveBack("shared");
+      return reply.code(400).send({
+        error: "not_a_self_preapproval",
+        detail: "this route commits a self-preapproval only; nothing was submitted",
+      });
+    }
+    if (svc.signerKeys) {
+      let hash: string | null = null;
+      try {
+        hash = await inspection.signedHashHex(RELAY_MAX_HASH_STEPS);
+      } catch {
+        hash = null;
+      }
+      const version = req.body?.hashingSchemeVersion ?? "HASHING_SCHEME_VERSION_V2";
+      const bound =
+        hash && inspection.actAs.length === 1 && inspection.actAs[0] === party && version === "HASHING_SCHEME_VERSION_V2"
+          ? await signatureCovers(hash, partySignatures, party, svc.signerKeys, svc.rememberSignerKeys)
+          : "mismatch";
+      if (bound === "keys_unavailable") {
+        giveBack();
+        return reply.code(429).header("Retry-After", "3").send({
+          error: "signer_keys_unavailable",
+          detail: "the signer's keys could not be read; nothing was submitted, retry later",
+        });
+      }
+      if (bound !== "ok") {
+        giveBack("shared");
+        return reply.code(400).send({
+          error: "signature_mismatch",
+          detail: "the signature does not cover this self-preapproval as the relay reads it; nothing was submitted",
+        });
+      }
+    }
     try {
       let r: { updateId: string };
       try {
         r = await svc.selfPreapproval.executeSelfPreapproval({
           party,
-          preparedTransaction,
+          preparedTransaction: selfPreapproval,
           hashingSchemeVersion:
             req.body?.hashingSchemeVersion ?? "HASHING_SCHEME_VERSION_V2",
           partySignatures,
@@ -1135,7 +1401,7 @@ export async function registerWalletRoutes(
       // second creation fee for a preapproval that committed.
       if (err instanceof SubmissionOutcomeUnknownError) {
         req.log.error(
-          { party, err },
+          { party, err, completionWait: completionWaitOf(err) },
           "preapproval/self/commit: submission accepted but its completion could not be read; outcome UNKNOWN"
         );
         return reply.code(503).header("Retry-After", "3").send({
@@ -1609,6 +1875,7 @@ export async function registerWalletRoutes(
     // faucet/claim, preapproval/self/commit) already carries a
     // limiter; these three did not, so the cheapest way to make us pay was the
     // one door with no lock on it.
+    if (refusePaused(reply)) return;
     if (refuseRunner(req, reply)) return;
     const { onboardingTransactions, multiHashSignatures, covalidation: covalidationAsked } =
       req.body ?? ({} as never);
@@ -1962,6 +2229,9 @@ export async function registerWalletRoutes(
       if (!body?.commands?.length || !body?.actAs?.length) {
         return reply.code(400).send({ error: "commands and actAs required" });
       }
+      if (!Array.isArray(body.actAs) || body.actAs.some((p) => typeof p !== "string" || p.length > MAX_PARTY_CHARS)) {
+        return reply.code(400).send({ error: "actAs must be a list of party ids" });
+      }
       // WHAT we will build, not just for whom.
       //
       // This route is reachable without a credential, on purpose: it is how the
@@ -1981,7 +2251,7 @@ export async function registerWalletRoutes(
       );
       if (denied !== undefined) {
         req.log.warn(
-          { denied, actAs: body.actAs },
+          { denied: denied.slice(0, MAX_PARTY_CHARS), actAs: body.actAs.slice(0, 3), actAsCount: body.actAs.length },
           "wallet relay: refused submit/prepare for a choice outside the allowlist"
         );
         return reply.code(400).send({
@@ -2016,11 +2286,16 @@ export async function registerWalletRoutes(
   // ── Submit: execute with the agent's party signature ──
   app.post<{ Body: InteractiveExecuteBody }>(
     "/v1/wallet/submit/execute",
+    { bodyLimit: RELAY_EXECUTE_BODY_LIMIT },
     async (req, reply) => {
       if (!authed(req, reply)) return;
       const body = req.body;
       if (!body?.preparedTransaction) {
         return reply.code(400).send({ error: "preparedTransaction required" });
+      }
+      const preparedTransaction = canonicalBase64(body.preparedTransaction);
+      if (!preparedTransaction) {
+        return reply.code(400).send({ error: "preparedTransaction must be base64" });
       }
       // Bound the submission BEFORE it happens — past this line we spend real
       // Global Synchronizer traffic on someone else's bytes.
@@ -2030,6 +2305,9 @@ export async function registerWalletRoutes(
       // grow that Map by whatever it liked simply by varying the field. Keep
       // it only when it looks like a party; anything else shares one bucket.
       const claimedParty = body.partySignatures?.signatures?.[0]?.party;
+      if (typeof claimedParty === "string" && claimedParty.length > MAX_PARTY_CHARS) {
+        return reply.code(400).send({ error: "partySignatures party is malformed" });
+      }
       const submitParty =
         typeof claimedParty === "string" && FAUCET_PARTY_RE.test(claimedParty)
           ? claimedParty
@@ -2078,20 +2356,93 @@ export async function registerWalletRoutes(
           .send({ error: "too many submissions" });
       }
       try {
-        const submissionId = body.submissionId || randomUUID();
         // Execute, and read the completion, on the participant hosting the
         // signing party: the offset and the completion stream are local to it.
-        const ledger = submitParty !== "unknown" ? await ledgerFor(submitParty) : { client: svc.client, userId: svc.userId };
-        const offset0 = (await ledger.client.getLedgerEnd()).offset;
+        const ledger: { client: typeof svc.client; userId: string; id?: string } =
+          submitParty !== "unknown" ? await ledgerFor(submitParty) : { client: svc.client, userId: svc.userId };
         // Breaker and global arm, here and not at admission: this is the line
         // past which the caller's bytes spend our traffic.
         const giveBack = submitSpend(req, reply, "submit/execute");
         if (!giveBack) return;
+        // The same bytes may reach /settle as a payment. One record per signed
+        // transaction across both routes: bytes whose payer was told nothing
+        // moved stay dead, and a copy never runs beside one already in flight.
+        const markMode = svc.settleDispatchMark ?? "off";
+        let settleKey: string | null = null;
+        if (svc.inlineSettles && svc.signerKeys) {
+          const k = await relaySettleKey(preparedTransaction);
+          let refusal: { status: number; error: string; detail: string } | null = null;
+          if (k.kind === "unreadable") {
+            refusal = { status: 400, error: "transaction_unreadable", detail: "this transaction could not be read; nothing was submitted" };
+          } else if (k.kind === "key") {
+            const [signer] = k.actAs;
+            const bound =
+              k.actAs.length === 1 && signer !== undefined && signer === submitParty &&
+              body.hashingSchemeVersion === "HASHING_SCHEME_VERSION_V2"
+                ? await signatureCovers(k.key, body.partySignatures, signer, svc.signerKeys, svc.rememberSignerKeys)
+                : "mismatch";
+            if (bound === "ok") settleKey = k.key;
+            else if (bound === "keys_unavailable") {
+              refusal = { status: 429, error: "signer_keys_unavailable", detail: "the signer's keys could not be read; nothing was submitted, retry later" };
+            } else {
+              refusal = { status: 400, error: "signature_mismatch", detail: "the signature does not cover this transaction as the relay reads it; nothing was submitted" };
+            }
+          }
+          if (refusal && markMode === "enforce") {
+            // Bytes that cost a decode and a hash keep the caller's own slot; an
+            // outage of ours gives it back.
+            giveBack(refusal.status === 429 ? undefined : "shared");
+            req.log.warn({ party: submitParty, error: refusal.error }, "submit/execute refused before its settle record");
+            if (refusal.status === 429) reply.header("Retry-After", "3");
+            return reply.code(refusal.status).send({ error: refusal.error, detail: refusal.detail });
+          }
+        }
+        if (settleKey && (await answerSettleRecord(req, reply, settleKey, markMode))) {
+          giveBack();
+          return reply;
+        }
+        // A recorded transfer gets an id only this relay knows: the completion
+        // it reads, and /settle's resolve of its mark, are looked up by it.
+        const submissionId = settleKey ? `relay-${randomUUID()}` : body.submissionId || randomUUID();
+        let offset0: number;
+        try {
+          offset0 = (await ledger.client.getLedgerEnd()).offset;
+        } catch (err) {
+          giveBack();
+          throw err;
+        }
+        let marked = false;
+        if (settleKey && svc.inlineSettles && markMode !== "off") {
+          const first = await svc.inlineSettles.recordDispatched(settleKey, {
+            submissionId,
+            beginExclusive: offset0,
+            ...(ledger.id !== undefined ? { participant: ledger.id } : {}),
+          });
+          if (first !== true && markMode === "enforce") {
+            giveBack();
+            return first === "unrecorded" ? settleStoreUnavailable(req, reply) : stillInFlight(req, reply);
+          }
+          marked = first === true;
+        }
+        // The mark goes only when nothing can commit: a duplicate says an
+        // earlier submission of these bytes did.
+        const unmark = async (err: unknown): Promise<void> => {
+          if (!marked || !settleKey) return;
+          if ((err as { code?: unknown } | null)?.code !== "NOT_SENT" && !isFinalRejection(err)) return;
+          await svc.inlineSettles?.clearDispatched(settleKey, submissionId).catch(() => undefined);
+        };
         let r: Awaited<ReturnType<typeof ledger.client.interactiveSubmissionExecute>>;
         try {
-          r = await ledger.client.interactiveSubmissionExecute({ ...body, submissionId });
+          r = await ledger.client.interactiveSubmissionExecute({
+            preparedTransaction,
+            partySignatures: body.partySignatures,
+            hashingSchemeVersion: body.hashingSchemeVersion,
+            submissionId,
+            ...(body.deduplicationPeriod !== undefined ? { deduplicationPeriod: body.deduplicationPeriod } : {}),
+          });
         } catch (err) {
           noteSubmitFailure(err, giveBack, [submissionId, ...signingParties(body.partySignatures)]);
+          await unmark(err);
           throw err;
         }
         // THE EXECUTE POST HAS RETURNED 200. The submission is accepted and will
@@ -2101,7 +2452,7 @@ export async function registerWalletRoutes(
         // submission, it can never unmake it.
         //
         // So a failure to read is not a failure to submit. pollCompletionUpdateId
-        // gives up with INVALID_RESPONSE after ~12s and gets there on ANY failure
+        // gives up with INVALID_RESPONSE at its deadline and gets there on ANY failure
         // of the completion read (readCompletions turns a token-refresh 401, a
         // participant 5xx or a bridge 502/504 into an empty list). That escaped
         // into relayError as a 502 — a definite "your submission failed" — for a
@@ -2120,7 +2471,7 @@ export async function registerWalletRoutes(
             // Nothing to poll with, and the submission is already in flight. A
             // 200 carrying `{updateId: undefined}` would dress that unknown up
             // as a success the caller cannot verify.
-            return outcomeUnknown(reply, "submit/execute", submissionId);
+            return outcomeUnknown(reply, "submit/execute", settleKey ? undefined : submissionId);
           }
           try {
             updateId = await ledger.client.pollCompletionUpdateId(
@@ -2131,14 +2482,20 @@ export async function registerWalletRoutes(
             );
           } catch (err) {
             if ((err as { code?: unknown } | null)?.code === "SUBMISSION_FAILED") {
+              await unmark(err);
               throw err;
             }
             req.log.error(
-              { party, submissionId, err },
+              { party, submissionId, err, completionWait: completionWaitOf(err) },
               "submit/execute: submission accepted but its completion could not be read; outcome UNKNOWN"
             );
-            return outcomeUnknown(reply, "submit/execute", submissionId);
+            return outcomeUnknown(reply, "submit/execute", settleKey ? undefined : submissionId);
           }
+        }
+        if (settleKey && svc.inlineSettles && markMode !== "off") {
+          await svc.inlineSettles.recordSettled(settleKey, updateId).catch((err: unknown) => {
+            req.log.error({ err, updateId }, "submit/execute: committed, but its settle record could not be written");
+          });
         }
         // Committed: the traffic was there. The breaker's rate arm counts it.
         submitBreaker.recordSuccess(Date.now());
@@ -2797,6 +3154,38 @@ export async function registerWalletRoutes(
 
   /** Each party's settlements tied to its fills, over its whole history. */
   const fillIndexes = new TcFillIndexes();
+  /** How far each participant pruned its history, learned from its refusal of an earlier read.
+   *  Reads start after it: the participant keeps nothing at or below it. Only moves up. */
+  const prunedTo = new Map<string, number>();
+  type UpdatesRead = (args: {
+    filter: ReturnType<typeof tradecraftUpdatesFilter>;
+    beginExclusive: number;
+    endInclusive: number;
+    limit: number;
+  }) => Promise<{ transactions: LedgerTransaction[]; rows: number; lastOffset?: number | undefined }>;
+  /** One page of (beginExclusive, endInclusive], from where the participant still has records.
+   *  `from` is where the read began. A participant that pruned further than known says how far in
+   *  its refusal, and the read starts again from there, once. */
+  const readKept = async (
+    participant: string,
+    read: UpdatesRead,
+    args: Parameters<UpdatesRead>[0],
+    log: (prunedUpTo: number) => void
+  ): Promise<Awaited<ReturnType<UpdatesRead>> & { from: number }> => {
+    let from = Math.max(args.beginExclusive, prunedTo.get(participant) ?? 0);
+    for (let attempt = 0; ; attempt++) {
+      if (from >= args.endInclusive) return { transactions: [], rows: 0, from };
+      try {
+        return { ...(await read({ ...args, beginExclusive: from })), from };
+      } catch (err) {
+        const pruned = prunedOffsetOf(err);
+        if (attempt > 0 || pruned === undefined || pruned <= from) throw err;
+        prunedTo.set(participant, Math.max(prunedTo.get(participant) ?? 0, pruned));
+        log(pruned);
+        from = pruned;
+      }
+    }
+  };
 
   // ── A party's Tradecraft queued-mode history ──
   //    Fills, cancellations and settlements, so a trader can tell a filled
@@ -2875,11 +3264,13 @@ export async function registerWalletRoutes(
         });
       }
       const filter = tradecraftUpdatesFilter(party, ids);
-      const page = await readUpdates({ filter, beginExclusive: q.after, endInclusive: end, limit: q.limit });
+      const prunedLog = (prunedUpTo: number) =>
+        req.log.info({ participant, prunedUpTo }, "wallet relay tradecraft-updates: the participant pruned its history; reads start after it");
+      const page = await readKept(participant, readUpdates, { filter, beginExclusive: q.after, endInclusive: end, limit: q.limit }, prunedLog);
       const complete = page.rows < q.limit;
       // Resume from here. A full page may stop mid-range; an exhausted range
       // resumes at the ledger end it was read against.
-      const next = complete ? end : (page.lastOffset ?? q.after);
+      const next = complete ? end : (page.lastOffset ?? page.from);
       const updates = await summarizeTradecraftPage(party, page.transactions);
       // On request, tie settlements to the fills they settle. That needs the
       // party's records before the page too. Its fill index holds them once it
@@ -2890,8 +3281,21 @@ export async function registerWalletRoutes(
       let orderCidsComplete: boolean | undefined;
       if (q.orderCids) {
         try {
-          orderCidsComplete = await tagFromFillIndex(fillIndexes, { participant, party }, { after: q.after, next, end, updates }, {
-            read: (beginExclusive, endInclusive, limit) => readUpdates({ filter, beginExclusive, endInclusive, limit }),
+          orderCidsComplete = await tagFromFillIndex(fillIndexes, { participant, party }, { after: page.from, next, end, updates }, {
+            read: (beginExclusive, endInclusive, limit) =>
+              readKept(participant, readUpdates, { filter, beginExclusive, endInclusive, limit }, prunedLog),
+            // What the party held where the participant's history now starts: its Tradecraft
+            // allocations and open orders (one ACS read, only when the index starts there).
+            ...(client.queryActiveContractsSlice
+              ? {
+                  heldAt: async (offset: number) => {
+                    const slice = await client.queryActiveContractsSlice!(filter, TC_UPDATES_MAX_LIMIT, offset);
+                    if (!slice.complete) return undefined;
+                    const held = { updateId: `held@${offset}`, offset, events: slice.events.map((ev) => ({ CreatedEvent: ev })) };
+                    return summarizeTradecraftPage(party, [held]);
+                  },
+                }
+              : {}),
             ledgerEnd: async () => (await client.getLedgerEnd()).offset,
             allowRead: () => readBudget(req),
             warn: (detail, message) => req.log.warn({ party, ...detail }, `wallet relay tradecraft-updates: ${message}`),
@@ -2918,6 +3322,8 @@ export async function registerWalletRoutes(
         next,
         ledgerEnd: end,
         complete,
+        // The participant keeps nothing at or below this offset: the page starts after it.
+        ...(page.from > q.after ? { prunedUpTo: page.from } : {}),
         ...(orderCidsComplete !== undefined ? { orderCidsComplete } : {}),
         updates,
       });
@@ -3614,11 +4020,17 @@ export async function registerWalletRoutes(
   });
   /** What callers without a trusted key may take of the global arm. Three
    *  quarters, so anonymous callers holding the whole share still leave the
-   *  hosted MCP a quarter of the minute (the onboarding split, same reason). */
+   *  hosted MCP a quarter of the minute (the onboarding split, same reason).
+   *  An explicit share (submitRateMaxAnonymous) instead lets the global grow for
+   *  a partner's key without growing what anyone without a key may spend. */
   const submitAnonShare = (() => {
     const g = svc.submitRateMaxGlobal ?? 0;
-    return g > 0 ? Math.max(1, Math.floor(g * 0.75)) : 0;
+    if (g <= 0) return 0;
+    const explicit = svc.submitRateMaxAnonymous;
+    return explicit !== undefined && explicit >= 1 ? Math.min(g, explicit) : Math.max(1, Math.floor(g * 0.75));
   })();
+  /** One trusted key's minute inside the global; 0 = only the global bounds it. */
+  const submitTrustedKeyShare = Math.max(0, svc.submitRateMaxPerTrustedKey ?? 0);
   /** What one network (an IPv4 address, an IPv6 /64) without a trusted key may
    *  take of that share: a third. Below it on purpose: the per-key (60) and
    *  per-IP (240) caps are both above the share, so one caller with one party
@@ -3687,6 +4099,7 @@ export async function registerWalletRoutes(
    * a give-back for a submission the participant then refused outright (a
    * definite 4xx, nothing sequenced): junk the participant rejects on sight
    * must not hold the minute shared with everyone who does pay.
+   * `giveBack("shared")` is for bytes the relay refused itself: the caller keeps paying its own share.
    *
    * Both refusals answer 429, never 5xx. The wallet reads a 5xx on a
    * submitting route as "this may have committed, check the balance before
@@ -3696,7 +4109,7 @@ export async function registerWalletRoutes(
     req: FastifyRequest,
     reply: FastifyReply,
     where: string
-  ): false | (() => void) => {
+  ): false | ((only?: "shared") => void) => {
     const now = Date.now();
     if (submitBreaker.isOpen(now)) {
       // Error, not warn, as on /settle: our traffic is probably gone.
@@ -3712,14 +4125,31 @@ export async function registerWalletRoutes(
       return false;
     }
     const netKey = `submit-global:net:${ipBucket(clientIp(req))}`;
-    const keys = isTrusted(req)
-      ? []
-      : [
-          { key: "submit-global:anonymous", max: submitAnonShare },
-          { key: netKey, max: submitNetShare },
-        ];
+    const trustedIdx = trustedKeyIndex(req, svc.trustedKeys);
+    // Bucket by position: the key itself never becomes a map key or a log field.
+    const trustedKey = `submit-global:trusted:${trustedIdx}`;
+    const keys =
+      trustedIdx !== -1
+        ? [{ key: trustedKey, max: submitTrustedKeyShare }]
+        : [
+            { key: "submit-global:anonymous", max: submitAnonShare },
+            { key: netKey, max: submitNetShare },
+          ];
     if (!submitLimiter.allowKeys(keys, now)) {
-      if (!isTrusted(req) && !submitLimiter.peek(netKey, now, submitNetShare)) {
+      if (trustedIdx !== -1 && !submitLimiter.peek(trustedKey, now, submitTrustedKeyShare)) {
+        // This key's own share: a partner's burst, not an attack. No strike.
+        req.log.warn(
+          { where, trustedKey: trustedIdx, share: submitTrustedKeyShare },
+          "wallet relay: this key's share of the submission minute is used up — nothing submitted"
+        );
+        svc.metrics?.recordRateLimited("relay_submit");
+        reply
+          .code(429)
+          .header("Retry-After", "60")
+          .send({ error: "too many submissions for this key; nothing was submitted" });
+        return false;
+      }
+      if (trustedIdx === -1 && !submitLimiter.peek(netKey, now, submitNetShare)) {
         // This network's share. No strike (see submitNetShare): refused, not
         // punished, like the daily onboarding shares.
         req.log.warn(
@@ -3747,10 +4177,10 @@ export async function registerWalletRoutes(
       return false;
     }
     let given = false;
-    return () => {
+    return (only) => {
       if (given) return;
       given = true;
-      submitLimiter.release(keys, now);
+      submitLimiter.release(only === "shared" ? keys.filter((k) => k.key === "submit-global:anonymous") : keys, now);
     };
   };
   /** After the participant answered a relay submission: feed the breaker, and
@@ -4549,7 +4979,11 @@ export async function registerWalletRoutes(
     // log it is that the SHAPE of the rejections over time is the diagnosis.
     const badInput = (reason: string) => {
       req.log.info(
-        { reason, party: party ?? null, receiver: receiver ?? null },
+        {
+          reason,
+          party: party?.slice(0, MAX_PARTY_CHARS) ?? null,
+          receiver: receiver?.slice(0, MAX_PARTY_CHARS) ?? null,
+        },
         "pay/prepare rejected: bad input"
       );
       return reply.code(400).send({ error: reason });
@@ -4560,7 +4994,12 @@ export async function registerWalletRoutes(
     if (!party || !receiver || !amount) {
       return badInput("party, receiver, amount required");
     }
-    if (!FAUCET_PARTY_RE.test(party) || !FAUCET_PARTY_RE.test(receiver)) {
+    if (
+      party.length > MAX_PARTY_CHARS ||
+      receiver.length > MAX_PARTY_CHARS ||
+      !FAUCET_PARTY_RE.test(party) ||
+      !FAUCET_PARTY_RE.test(receiver)
+    ) {
       return badInput("party or receiver is malformed");
     }
     if (party === receiver) {
@@ -4691,7 +5130,10 @@ export async function registerWalletRoutes(
         false
       );
       if (!admitted) {
-        req.log.warn({ party, network: net }, "pay/prepare refused: caller over its per-minute admission");
+        req.log.warn(
+          { party: party.slice(0, MAX_PARTY_CHARS), network: net },
+          "pay/prepare refused: caller over its per-minute admission"
+        );
         return reply
           .code(429)
           .header("Retry-After", "60")
@@ -4764,9 +5206,7 @@ export async function registerWalletRoutes(
           { party, receiver, balanceCc: totalCc.toFixed(10), amountCc: amount },
           "pay/prepare rejected: insufficient holdings"
         );
-        return reply.code(400).send({
-          error: `insufficient holdings: balance ${totalCc.toFixed(10)} CC < amount ${amount} CC`,
-        });
+        return reply.code(400).send({ error: "insufficient holdings", code: "insufficient_holdings" });
       }
       const now = Date.now();
       const executeBefore = new Date(now + ebSeconds * 1000).toISOString();

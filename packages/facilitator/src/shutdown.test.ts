@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from "vitest";
-import { createShutdownHandler, DRAIN_DEADLINE_MS } from "./shutdown.js";
+import { readFileSync } from "node:fs";
+import { createShutdownHandler, DRAIN_DEADLINE_MS, drainDeadlineMs } from "./shutdown.js";
 
 function deps(close: () => Promise<void>) {
   const info: Array<[unknown, string]> = [];
@@ -61,13 +62,18 @@ describe("shutdown drains, but not forever", () => {
     expect(exits).toEqual([0]);
   });
 
-  it("the deadline is longer than one worst-case in-flight settle", () => {
-    // 45s execute budget + 20 x 600ms completion poll ~= 57s. The default has to
-    // clear that, or a deploy routinely cuts an honest settle in half; and it
-    // has to stay under the compose stop_grace_period, or Docker kills us before
-    // we can log. Pinned so a future tweak to either number is a visible change.
-    expect(DRAIN_DEADLINE_MS).toBeGreaterThanOrEqual(45_000);
-    expect(DRAIN_DEADLINE_MS).toBeLessThan(70_000);
+  it("the deadline outlasts an in-flight settle and stays under every compose grace", () => {
+    // A settle ends by its deadline plus a last completion read; the drain has
+    // to clear that, or a deploy cuts an honest settle in half, and stay under
+    // stop_grace_period, or Docker kills us before we can log. The settle
+    // deadline is at most 60 s.
+    expect(DRAIN_DEADLINE_MS).toBe(drainDeadlineMs(55_000));
+    expect(drainDeadlineMs(55_000)).toBeGreaterThanOrEqual(55_000 + 2_000);
+    for (const compose of ["mainnet-standalone", "testnet", "devnet"]) {
+      const text = readFileSync(new URL(`../../../ops/${compose}/docker-compose.yml`, import.meta.url), "utf8");
+      const grace = Number(/stop_grace_period: (\d+)s/.exec(text)?.[1]) * 1000;
+      expect(drainDeadlineMs(60_000), compose).toBeLessThan(grace);
+    }
   });
 
   it("clears its own timer, so a clean drain does not keep the process alive", async () => {

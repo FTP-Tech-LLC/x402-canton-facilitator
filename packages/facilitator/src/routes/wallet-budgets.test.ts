@@ -4,11 +4,16 @@
  * facilitator-wide arm and traffic breaker on the routes that spend our Global
  * Synchronizer traffic (submit/execute, preapproval/self/commit).
  */
+import { readFileSync } from "node:fs";
 import { CantonError } from "@ftptech/x402-canton-ledger";
 import { describe, it, expect, vi, afterEach } from "vitest";
 import Fastify from "fastify";
 import { registerWalletRoutes, type WalletRelayServices } from "./wallet.js";
 import { createScanBudget } from "../scan-budget.js";
+const SELF_PREAPPROVAL_B64 = readFileSync(
+  new URL("../../../agent-wallet/src/__fixtures__/mainnet-self-preapproval-create.b64", import.meta.url),
+  "utf8"
+).trim();
 
 function mockClient(over: Record<string, unknown> = {}) {
   return {
@@ -161,7 +166,7 @@ describe("relay submissions: a facilitator-wide arm and a traffic breaker", () =
       method: "POST",
       url: "/v1/wallet/preapproval/self/commit",
       remoteAddress,
-      payload: { party, preparedTransaction: "cHJlcA==", partySignatures: { signatures: [{ party, signatures: [{}] }] } },
+      payload: { party, preparedTransaction: SELF_PREAPPROVAL_B64, partySignatures: { signatures: [{ party, signatures: [{}] }] } },
     });
   /** What the participant answers when our traffic is gone (see settle.ts:
    *  a sequencer/traffic verdict arrives as HTTP 5xx with ABORTED in the body). */
@@ -261,6 +266,50 @@ describe("relay submissions: a facilitator-wide arm and a traffic breaker", () =
     await a.close();
   });
 
+  it("a pinned anonymous share: the ceiling rises for a partner's key, callers without one keep their minute", async () => {
+    // Ceiling 12, anonymous pinned at 3: one network gets 1, not a third of 9.
+    const client = mockClient();
+    const a = await build(
+      svc({ client: client as never, submitRateMaxGlobal: 12, submitRateMaxAnonymous: 3, trustedKeys: [TRUSTED_KEY] })
+    );
+    expect((await exec(a, P(1), "198.51.100.1")).statusCode).toBe(200);
+    expect((await exec(a, P(1), "198.51.100.1")).statusCode).toBe(429); // this network's share
+    expect((await exec(a, P(2), "198.51.100.2")).statusCode).toBe(200);
+    expect((await exec(a, P(3), "198.51.100.3")).statusCode).toBe(200);
+    expect((await exec(a, P(4), "198.51.100.4")).statusCode).toBe(429); // the anonymous 3 are used
+    // A partner sending every wallet from one server takes the rest of the ceiling.
+    for (let i = 0; i < 9; i++) expect((await exec(a, P(10 + i), "203.0.113.7", trusted)).statusCode).toBe(200);
+    expect((await exec(a, P(30), "203.0.113.7", trusted)).statusCode).toBe(429);
+    expect(client.interactiveSubmissionExecute).toHaveBeenCalledTimes(12);
+    await a.close();
+  });
+
+  it("each trusted key has its own minute inside the ceiling: one partner's burst leaves the others room", async () => {
+    const PARTNER = "partner-relay-key-for-tests-only-0000000";
+    const client = mockClient();
+    const a = await build(
+      svc({
+        client: client as never,
+        submitRateMaxGlobal: 10,
+        submitRateMaxPerTrustedKey: 4,
+        trustedKeys: [TRUSTED_KEY, PARTNER],
+      })
+    );
+    const partner = { "x-agent-key": PARTNER };
+    for (let i = 0; i < 4; i++) expect((await exec(a, P(i), "203.0.113.7", partner)).statusCode).toBe(200);
+    const fifth = await exec(a, P(9), "203.0.113.7", partner);
+    expect(fifth.statusCode).toBe(429);
+    expect(fifth.headers["retry-after"]).toBe("60");
+    expect(fifth.json()).toEqual({ error: "too many submissions for this key; nothing was submitted" });
+    // The hosted MCP's key still has its own four, from another address.
+    for (let i = 0; i < 4; i++) expect((await exec(a, P(20 + i), "203.0.113.8", trusted)).statusCode).toBe(200);
+    expect((await exec(a, P(30), "203.0.113.8", trusted)).statusCode).toBe(429);
+    // Callers without a key keep their share of the ceiling (3/4 of 10, one network 2).
+    expect((await exec(a, P(40), "198.51.100.1")).statusCode).toBe(200);
+    expect(client.interactiveSubmissionExecute).toHaveBeenCalledTimes(9);
+    await a.close();
+  });
+
   it("a submission the participant refused outright gives its slot back", async () => {
     // Junk that the participant rejects on sight (bad signature, malformed
     // bytes) burns no traffic, so it must not hold the minute shared with
@@ -294,6 +343,23 @@ describe("relay submissions: a facilitator-wide arm and a traffic breaker", () =
     expect(junk.statusCode).toBe(502);
     expect(execute).toHaveBeenCalledTimes(1);
     expect((await exec(a, P(1), "198.51.100.1")).statusCode).toBe(200);
+    await a.close();
+  });
+
+  it("a party longer than a Canton party id is refused before any budget, and nothing is submitted", async () => {
+    const LONG = `${"a".repeat(250)}::1220${"ab".repeat(32)}`;
+    const client = mockClient();
+    const executeSelfPreapproval = vi.fn().mockResolvedValue({ updateId: "u2" });
+    const a = await build(
+      svc({ client: client as never, submitRateMaxPerIp: 1, selfPreapproval: { executeSelfPreapproval } as never })
+    );
+    expect((await exec(a, LONG, "198.51.100.70")).statusCode).toBe(400);
+    expect((await commit(a, LONG, "198.51.100.71")).statusCode).toBe(400);
+    expect(client.interactiveSubmissionExecute).not.toHaveBeenCalled();
+    expect(executeSelfPreapproval).not.toHaveBeenCalled();
+    // The refusals took no admission: each address still has its one.
+    expect((await exec(a, P(1), "198.51.100.70")).statusCode).toBe(200);
+    expect((await commit(a, P(2), "198.51.100.71")).statusCode).toBe(200);
     await a.close();
   });
 
@@ -688,6 +754,31 @@ describe("pay/prepare: admission per caller, and one factory resolve per receive
     for (let i = 0; i < 4; i++) expect((await pay(a, A(9), M(10 + i), "198.51.100.30", trusted)).statusCode).toBe(200);
     // Not a strike: a NAT full of honest agents reaches this together.
     expect((await pay(a, A(4), M(20), "198.51.100.30")).json().error ?? "").not.toContain("suspended");
+    await a.close();
+  });
+
+  it("refuses a party longer than a Canton party id before its admission, and logs no more of it", async () => {
+    const factory = scanStub();
+    const client = mockClient({ queryActiveContracts: funded() });
+    const lines: string[] = [];
+    const a = Fastify({ logger: { level: "info", stream: { write: (l: string) => lines.push(l) } } });
+    await registerWalletRoutes(
+      a,
+      svc({ client: client as never, tfPay, payPrepareRateMaxPerKey: 1, payPrepareRateMaxPerIp: 1 })
+    );
+    const long = `${"a".repeat(100_000)}::1220${"ab".repeat(32)}`;
+    for (const [party, receiver] of [
+      [long, M(1)],
+      [A(1), long],
+    ] as const) {
+      const r = await pay(a, party, receiver);
+      expect(r.statusCode).toBe(400);
+      expect(r.json()).toEqual({ error: "party or receiver is malformed" });
+    }
+    expect(Math.max(...lines.map((l) => l.length))).toBeLessThan(2_000);
+    // The refusals took no admission: the address still has its one.
+    expect((await pay(a, A(1), M(2))).statusCode).toBe(200);
+    expect(factory).toHaveLength(1);
     await a.close();
   });
 

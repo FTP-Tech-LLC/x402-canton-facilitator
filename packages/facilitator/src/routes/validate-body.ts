@@ -16,6 +16,7 @@
 import type { FacilitatorRequest } from "@ftptech/x402-canton-core";
 import {
   DEFAULT_MAX_COMPRESSED_BYTES,
+  MAX_AMOUNT_DIGITS,
   MAX_SIGNATURE_B64_CHARS,
   MAX_PREPARED_TX_HASH_CHARS,
 } from "@ftptech/x402-canton-core";
@@ -27,6 +28,9 @@ import {
  *  have accepted. */
 const MAX_INLINE_B64_CHARS = Math.ceil(DEFAULT_MAX_COMPRESSED_BYTES / 3) * 4;
 const MAX_SIGNATURE_CHARS = MAX_SIGNATURE_B64_CHARS;
+
+/** Body limit of /verify and /settle: the largest inline payload is under 11k chars. */
+export const PAYMENT_BODY_LIMIT = 64 * 1024;
 
 export type BodyValidationOutcome =
   | { ok: true; body: FacilitatorRequest }
@@ -130,6 +134,14 @@ export function validateFacilitatorRequestShape(
   // stash carriage was removed — a payload carrying it is rejected, and its
   // sender must upgrade to a client that emits the inline form.
   if (inner.assetTransferMethod === "transfer-factory") {
+    // Before the legacy return, so the bound holds on every path.
+    const amount = isObject(raw.paymentRequirements) ? raw.paymentRequirements.amount : undefined;
+    if (typeof amount === "string" && amount.length > MAX_AMOUNT_DIGITS) {
+      return {
+        ok: false,
+        error: `paymentRequirements.amount must be at most ${MAX_AMOUNT_DIGITS} digits`,
+      };
+    }
     // NOT rejected here. A payload carrying `submissionRef` parses fine — it is
     // a working client of the older shape, so the answer is a VERDICT, not a
     // malformed-request 400. This repo's own conformance contract says so:

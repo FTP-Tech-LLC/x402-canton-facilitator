@@ -130,6 +130,32 @@ describe("/verify when the shared Scan budget sheds the Rule 7 lookup", () => {
   });
 });
 
+describe("/verify refuses an oversized amount or body before any work", () => {
+  const withAmount = (amount: string, payloadOver: Record<string, unknown> = {}) => {
+    const b = body(payloadOver);
+    (b.paymentRequirements as { amount: string }).amount = amount;
+    return b;
+  };
+
+  it("an amount longer than a ledger amount is a 400, not a conversion", async () => {
+    const a = await app(services());
+    const r = await verify(a, withAmount("9".repeat(39)));
+    expect(r.statusCode).toBe(400);
+    expect(r.json()).toEqual({ error: "paymentRequirements.amount must be at most 38 digits" });
+    // The legacy carriage too, though nothing converts its amount.
+    expect((await verify(a, withAmount("9".repeat(39), { submissionRef: "x" }))).statusCode).toBe(400);
+    await a.close();
+  });
+
+  it("a body over 64 KiB is a 413; the largest inline payload fits", async () => {
+    const a = await app(services());
+    expect((await verify(a, withAmount("9".repeat(100_000)))).statusCode).toBe(413);
+    const largest = await verify(a, withAmount(ATOMIC, { preparedTransaction: "A".repeat(10_924) }));
+    expect(largest.statusCode).toBe(200);
+    await a.close();
+  });
+});
+
 describe("/verify junk through a merchant must not stop its honest payments", () => {
   /** The caps in force: VALID verifies per caller, invalid ones per caller and
    *  per (caller, claimed payer). Small numbers, same shape as production. */

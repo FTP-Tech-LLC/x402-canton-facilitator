@@ -248,17 +248,16 @@ describe("refusals and unknown outcomes", () => {
     }
   );
 
-  it("spec: when the mark failed to write, an unknown outcome keeps its old answer, since nothing guards a retry", async () => {
+  it("spec: when the mark fails to write, nothing is relayed, since nothing would guard a retry", async () => {
     const inner = createInMemoryInlineSettleStore();
     const store = { ...inner, recordDispatched: async () => "unrecorded" as const };
     const h = harness({ settleDispatchMark: "enforce", inlineSettles: store as never }, async () => {
       throw new SubmissionOutcomeUnknownError(new Error("no completion"));
     });
     const r = await settle(h.svc);
-    expect(r.status).toBe(200);
-    expect(r.json.success).toBe(false);
-    expect(r.json.errorReason).not.toBe("settlement_pending");
-    expect(r.json.network).toBe("canton:mainnet");
+    expect(r.status).toBe(503);
+    expect(r.json).toEqual({ error: "settle_store_unavailable" });
+    expect(h.executes()).toBe(0);
   });
 
   it("spec: repeats that resolve one dispatched payment together get one success", async () => {

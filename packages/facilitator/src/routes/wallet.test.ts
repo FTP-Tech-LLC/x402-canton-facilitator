@@ -1,4 +1,5 @@
 import { CantonError, ED25519_WIRE_CONSTANTS } from "@ftptech/x402-canton-ledger";
+import { readFileSync } from "node:fs";
 import { generateKeyPairSync, sign as cryptoSign } from "node:crypto";
 import { FaucetPreSubmitError } from "../canton/faucet.js";
 import { describe, it, expect, vi, afterEach } from "vitest";
@@ -12,6 +13,10 @@ import {
   createInMemoryFaucetStore,
   type FaucetClaimStore,
 } from "../db/faucet-store.js";
+const SELF_PREAPPROVAL_B64 = readFileSync(
+  new URL("../../../agent-wallet/src/__fixtures__/mainnet-self-preapproval-create.b64", import.meta.url),
+  "utf8"
+).trim();
 
 function mockClient(over: Record<string, unknown> = {}) {
   return {
@@ -174,6 +179,50 @@ describe("wallet relay routes", () => {
     });
   });
 
+  describe("onboarding pause window (a network topology freeze)", () => {
+    const fin = { onboardingTransactions: ["tx1"], multiHashSignatures: [{ format: "F", signature: "S", signingAlgorithmSpec: "A", signedBy: "fp1" }] };
+    const pause = { fromMs: Date.parse("2026-12-11T14:00:00Z"), untilMs: Date.parse("2026-12-12T15:00:00Z") };
+    afterEach(() => vi.useRealTimers());
+
+    it("inside the window finalize answers 503 onboarding_paused with Retry-After, allocates nothing, charges no limit and ends by itself", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(new Date("2026-12-12T14:30:00Z"));
+      const s = svc({ onboardPause: pause, onboardDailyMax: 1, onboardDailyMaxAnonymous: 1 });
+      const a = await build(s);
+      for (let i = 0; i < 3; i++) {
+        const f = await a.inject({ method: "POST", url: "/v1/wallet/onboard/finalize", payload: fin });
+        expect(f.statusCode).toBe(503);
+        expect(f.json()).toEqual({
+          error: "onboarding_paused",
+          message: "new wallets are paused until 2026-12-12T15:00:00Z for a Canton network upgrade; retry after that time",
+        });
+        expect(f.headers["retry-after"]).toBe("1800");
+        // the wallet prints the first 200 characters of a relay error: the whole answer fits
+        expect(f.body.length).toBeLessThan(200);
+      }
+      expect(s.client.allocateExternalParty).not.toHaveBeenCalled();
+      // prepare stays open: it allocates nothing, and a wallet restore needs it
+      expect((await a.inject({ method: "POST", url: "/v1/wallet/onboard/prepare", payload: pk })).statusCode).toBe(200);
+      // at UNTIL the window is over, and the refused attempts spent none of the day's share
+      vi.setSystemTime(new Date("2026-12-12T15:00:00Z"));
+      expect((await a.inject({ method: "POST", url: "/v1/wallet/onboard/finalize", payload: fin })).statusCode).toBe(200);
+      expect(s.client.allocateExternalParty).toHaveBeenCalledTimes(1);
+      await a.close();
+    });
+
+    it("before the window, and without one, finalize works as before", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(new Date("2026-12-11T13:59:59Z"));
+      const before = await build(svc({ onboardPause: pause }));
+      expect((await before.inject({ method: "POST", url: "/v1/wallet/onboard/finalize", payload: fin })).statusCode).toBe(200);
+      await before.close();
+      vi.setSystemTime(new Date("2026-12-12T14:30:00Z"));
+      const none = await build(svc());
+      expect((await none.inject({ method: "POST", url: "/v1/wallet/onboard/finalize", payload: fin })).statusCode).toBe(200);
+      await none.close();
+    });
+  });
+
   it("onboard/finalize → {party} + grants the relay user CanActAs", async () => {
     const s = svc();
     const a = await build(s);
@@ -237,6 +286,30 @@ describe("wallet relay routes", () => {
     expect(r.json().error).toBe("choice_not_allowed");
     // The point of refusing here rather than downstream: our participant never
     // did the work. If this ever fires, the guard has become decorative.
+    expect(prepare).not.toHaveBeenCalled();
+    await a.close();
+  });
+
+  it("submit/prepare refuses an actAs entry longer than a party id, and logs a bounded refusal", async () => {
+    const prepare = vi.fn();
+    const s = svc();
+    s.client.interactiveSubmissionPrepare = prepare as never;
+    const lines: string[] = [];
+    const a = Fastify({ bodyLimit: 8 * 1024 * 1024, logger: { level: "info", stream: { write: (l: string) => lines.push(l) } } });
+    await registerWalletRoutes(a, s);
+    const send = (choice: string, actAs: unknown) =>
+      a.inject({
+        method: "POST",
+        url: "/v1/wallet/submit/prepare",
+        payload: { commands: [{ ExerciseCommand: { choice } }], actAs },
+      });
+    const long = await send("Nope", ["a".repeat(4_000_000)]);
+    expect(long.statusCode).toBe(400);
+    expect(long.json()).toEqual({ error: "actAs must be a list of party ids" });
+    const many = await send("Nope", Array.from({ length: 50_000 }, (_, i) => `agent::1220${i}`));
+    expect(many.json().error).toBe("choice_not_allowed");
+    expect((await send("x".repeat(100_000), ["agent::12201"])).json().error).toBe("choice_not_allowed");
+    expect(Math.max(...lines.map((l) => l.length))).toBeLessThan(2_000);
     expect(prepare).not.toHaveBeenCalled();
     await a.close();
   });
@@ -1638,7 +1711,7 @@ describe("a trusted key's budgets are not its IP's", () => {
         url: "/v1/wallet/preapproval/self/commit",
         remoteAddress: IP,
         headers,
-        payload: { party, preparedTransaction: "cHJlcA==", partySignatures: { signatures: [{ party, signatures: [{}] }] } },
+        payload: { party, preparedTransaction: SELF_PREAPPROVAL_B64, partySignatures: { signatures: [{ party, signatures: [{}] }] } },
       });
     const P = "agent::1220aa000001";
     expect((await commit(P)).statusCode).toBe(200);
@@ -1933,7 +2006,7 @@ describe("every door to interactiveSubmissionExecute charges the SAME budget", (
   // looped it through the unbudgeted door instead.
   const body = {
     party: "agent::1220aaa",
-    preparedTransaction: "cHJlcA==",
+    preparedTransaction: SELF_PREAPPROVAL_B64,
     partySignatures: { signatures: [{ party: "agent::1220aaa", signatures: [{}] }] },
   };
 
@@ -2056,9 +2129,9 @@ describe("the submit budget key must be bounded", () => {
       });
     // Three requests, three DIFFERENT junk "parties", cap 2. They all collapse
     // onto the same bucket, so the third is refused.
-    await call("x".repeat(5000));
-    await call("y".repeat(5000));
-    const third = await call("z".repeat(5000));
+    await call("x".repeat(200));
+    await call("y".repeat(200));
+    const third = await call("z".repeat(200));
     expect(third.statusCode).toBe(429);
     await a.close();
   });
@@ -2630,7 +2703,7 @@ describe("preapproval/self/commit — submit budget", () => {
       remoteAddress,
       payload: {
         party,
-        preparedTransaction: "cHJlcA==",
+        preparedTransaction: SELF_PREAPPROVAL_B64,
         partySignatures: { signatures: [{ party, signatures: [{}] }] },
       },
     });
@@ -2799,7 +2872,7 @@ describe("preapproval/self/commit: unreadable completion is not a failed commit"
       url: "/v1/wallet/preapproval/self/commit",
       payload: {
         party: "merchant::1220aabbcc",
-        preparedTransaction: "pt",
+        preparedTransaction: SELF_PREAPPROVAL_B64,
         partySignatures: { signatures: [{ party: "merchant::1220aabbcc" }] },
       },
     });
@@ -3282,7 +3355,7 @@ describe("escalating cooldown — a per-party refusal is not host abuse", () => 
       remoteAddress,
       payload: {
         party,
-        preparedTransaction: "cHJlcA==",
+        preparedTransaction: SELF_PREAPPROVAL_B64,
         partySignatures: { signatures: [{ party, signatures: [{}] }] },
       },
     });
@@ -4734,6 +4807,14 @@ describe("a wallet with more holdings than one participant read lists", () => {
     const r = await (await app).inject(prepare("1.0000000000"));
     expect(r.statusCode).toBe(400);
     expect(r.json().error).toMatch(/insufficient holdings/);
+  });
+
+  it("pay/prepare's insufficient-holdings answer carries a code and no balance", async () => {
+    // pay/prepare takes any party without a read-proof, so its answer must not read the balance out.
+    const { app } = appWith({ tokenRegistries: REG, plain: async () => rows(3, "0.0100000000") });
+    const r = await (await app).inject(prepare("1.0000000000"));
+    expect(r.statusCode).toBe(400);
+    expect(r.json()).toEqual({ error: "insufficient holdings", code: "insufficient_holdings" });
   });
 
   it("pay/prepare coverable from the slice sends exactly the covering holdings to the registry resolve", async () => {

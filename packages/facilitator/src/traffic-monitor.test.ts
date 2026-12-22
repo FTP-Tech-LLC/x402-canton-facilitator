@@ -20,16 +20,20 @@ function fakeLog() {
 }
 
 describe("pollTrafficOnce", () => {
-  it("logs at INFO below the high-water mark", async () => {
+  // Prod shape: a large cumulative limit the validator tops up as it goes, so
+  // consumed/limit sits at 99.9% while 10 MB is still left.
+  const LIMIT = 10_000_000_000;
+
+  it("logs at INFO while at least the floor is left, however close consumed is to the limit", async () => {
     const log = fakeLog();
-    const scan = { getTrafficStatus: vi.fn().mockResolvedValue(status(50, 100)) };
+    const scan = { getTrafficStatus: vi.fn().mockResolvedValue(status(LIMIT - 10_000_000, LIMIT)) };
     const r = await pollTrafficOnce({
       scan,
       synchronizerId: "global-domain::1220",
       memberId: "PAR::ftp-validator-1::1220abc",
       log,
     });
-    expect(r).toEqual({ consumed: 50, limit: 100, fraction: 0.5 });
+    expect(r).toEqual({ consumed: LIMIT - 10_000_000, limit: LIMIT, remaining: 10_000_000 });
     expect(scan.getTrafficStatus).toHaveBeenCalledWith(
       "global-domain::1220",
       "PAR::ftp-validator-1::1220abc"
@@ -37,37 +41,39 @@ describe("pollTrafficOnce", () => {
     expect(log.info).toHaveBeenCalledTimes(1);
     expect(log.warn).not.toHaveBeenCalled();
     const [fields] = log.info.mock.calls[0]!;
-    expect(fields).toMatchObject({ total_consumed: 50, total_limit: 100 });
+    expect(fields).toMatchObject({ total_consumed: LIMIT - 10_000_000, total_limit: LIMIT, remaining: 10_000_000 });
   });
 
-  it("WARNs at/above the high-water mark (default 80%)", async () => {
+  it("WARNs when less than 0.5 MB is left (default floor); exactly 0.5 MB is still INFO", async () => {
     const log = fakeLog();
-    const scan = { getTrafficStatus: vi.fn().mockResolvedValue(status(85, 100)) };
-    const r = await pollTrafficOnce({
-      scan,
-      synchronizerId: "s",
-      memberId: "m",
-      log,
-    });
-    expect(r?.fraction).toBeCloseTo(0.85);
+    const scan = { getTrafficStatus: vi.fn().mockResolvedValue(status(LIMIT - 420_000, LIMIT)) };
+    expect((await pollTrafficOnce({ scan, synchronizerId: "s", memberId: "m", log }))?.remaining).toBe(420_000);
     expect(log.warn).toHaveBeenCalledTimes(1);
     expect(log.info).not.toHaveBeenCalled();
+    const [fields, msg] = log.warn.mock.calls[0]!;
+    expect(fields).toMatchObject({ remaining: 420_000 });
+    expect(msg).toBe("facilitator GS traffic low: 0.4 MB left (warns below 0.5 MB)");
+
+    scan.getTrafficStatus.mockResolvedValue(status(LIMIT - 500_000, LIMIT));
+    await pollTrafficOnce({ scan, synchronizerId: "s", memberId: "m", log });
+    expect(log.warn).toHaveBeenCalledTimes(1);
+    expect(log.info).toHaveBeenCalledTimes(1);
   });
 
-  it("honours a custom high-water fraction", async () => {
+  it("honours a custom floor", async () => {
     const log = fakeLog();
-    const scan = { getTrafficStatus: vi.fn().mockResolvedValue(status(60, 100)) };
+    const scan = { getTrafficStatus: vi.fn().mockResolvedValue(status(LIMIT - 10_000_000, LIMIT)) };
     await pollTrafficOnce({
       scan,
       synchronizerId: "s",
       memberId: "m",
       log,
-      highWaterFraction: 0.5,
+      warnRemainingBytes: 20_000_000,
     });
     expect(log.warn).toHaveBeenCalledTimes(1);
   });
 
-  it("treats total_limit 0 as fraction 0 (no div-by-zero, no spurious WARN)", async () => {
+  it("WARNs when no traffic was ever bought (total_limit 0)", async () => {
     const log = fakeLog();
     const scan = { getTrafficStatus: vi.fn().mockResolvedValue(status(0, 0)) };
     const r = await pollTrafficOnce({
@@ -76,9 +82,19 @@ describe("pollTrafficOnce", () => {
       memberId: "m",
       log,
     });
-    expect(r).toEqual({ consumed: 0, limit: 0, fraction: 0 });
-    expect(log.info).toHaveBeenCalledTimes(1);
-    expect(log.warn).not.toHaveBeenCalled();
+    expect(r).toEqual({ consumed: 0, limit: 0, remaining: 0 });
+    expect(log.warn).toHaveBeenCalledTimes(1);
+    expect(log.info).not.toHaveBeenCalled();
+  });
+
+  it("logInfo false drops the INFO line, never the WARN", async () => {
+    const log = fakeLog();
+    const scan = { getTrafficStatus: vi.fn().mockResolvedValue(status(LIMIT - 10_000_000, LIMIT)) };
+    await pollTrafficOnce({ scan, synchronizerId: "s", memberId: "m", log }, { logInfo: false });
+    expect(log.info).not.toHaveBeenCalled();
+    scan.getTrafficStatus.mockResolvedValue(status(LIMIT - 100_000, LIMIT));
+    await pollTrafficOnce({ scan, synchronizerId: "s", memberId: "m", log }, { logInfo: false });
+    expect(log.warn).toHaveBeenCalledTimes(1);
   });
 
   it("swallows a Scan error (logs WARN, returns null) so the interval survives", async () => {
@@ -169,5 +185,28 @@ describe("startTrafficMonitor — inert-safe gating", () => {
     // hang the process on shutdown.
     expect(timer && timer.hasRef()).toBe(false);
     if (timer) clearInterval(timer);
+  });
+
+  it("logs INFO on the first poll and every 10th after it, and WARNs on every low poll", async () => {
+    vi.useFakeTimers();
+    try {
+      const log = fakeLog();
+      const limit = 10_000_000_000;
+      const getTrafficStatus = vi.fn().mockResolvedValue(status(limit - 10_000_000, limit));
+      const timer = startTrafficMonitor(
+        { scan: { getTrafficStatus }, synchronizerId: "s", memberId: "m", log },
+        { intervalMs: 1_000 }
+      );
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(getTrafficStatus).toHaveBeenCalledTimes(11);
+      expect(log.info).toHaveBeenCalledTimes(2);
+      getTrafficStatus.mockResolvedValue(status(limit - 100_000, limit));
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(log.warn).toHaveBeenCalledTimes(3);
+      expect(log.info).toHaveBeenCalledTimes(2);
+      if (timer) clearInterval(timer);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

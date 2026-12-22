@@ -163,6 +163,28 @@ async function settleRaw(
   return out;
 }
 
+describe("/settle refuses an oversized amount or body before any work", () => {
+  const withAmount = (amount: string) => {
+    const b = body();
+    (b.paymentRequirements as { amount: string }).amount = amount;
+    return b;
+  };
+
+  it("an amount longer than a ledger amount is a 400, and nothing is relayed", async () => {
+    const h = harness();
+    const r = await settleRaw(h.svc, withAmount("9".repeat(39)));
+    expect(r.status).toBe(400);
+    expect(JSON.parse(r.body)).toEqual({ error: "paymentRequirements.amount must be at most 38 digits" });
+    expect(h.executes).toHaveLength(0);
+  });
+
+  it("a body over 64 KiB is a 413, and nothing is relayed", async () => {
+    const h = harness();
+    expect((await settleRaw(h.svc, withAmount("9".repeat(100_000)))).status).toBe(413);
+    expect(h.executes).toHaveLength(0);
+  });
+});
+
 describe("/settle inline — a retry must not burn traffic twice", () => {
   it("relays once, then answers the retry from the record", async () => {
     // The ledger already makes a replay harmless: the transfer names input
@@ -549,8 +571,9 @@ describe("the master switch turns the INLINE carriage off too", () => {
  * rejection that provably moved nothing.
  */
 describe("/settle inline — a definite rejection must not be reported as ambiguous", () => {
-  const reasonOf = async (thrown: unknown): Promise<string> => {
+  const reasonOf = async (thrown: unknown, mark: "enforce" | "off" = "enforce"): Promise<string> => {
     const h = harness({
+      settleDispatchMark: mark,
       transferFactory: {
         preapprovalKind: async () => "receiver",
         execute: async () => {
@@ -576,6 +599,15 @@ describe("/settle inline — a definite rejection must not be reported as ambigu
   it("still names contended inputs", async () => {
     expect(await reasonOf(new Error("INACTIVE_CONTRACTS: input have been archived"))).toBe(
       "invalid_exact_canton_input_contention"
+    );
+  });
+
+  it("with the mark off the bytes cannot be made dead, so neither is named", async () => {
+    expect(await reasonOf(new Error("INACTIVE_CONTRACTS: input have been archived"), "off")).toBe(
+      "invalid_exact_canton_execute_failed"
+    );
+    expect(await reasonOf(new Error("ITR_InsufficientFunds(...) the input holdings do not cover the amount"), "off")).toBe(
+      "invalid_exact_canton_execute_failed"
     );
   });
 
@@ -921,8 +953,8 @@ describe("/settle when the shared Scan budget sheds the Rule 7 lookup", () => {
     } as never);
     expect((await settleRaw(h.svc)).status).toBe(503);
     const text = await metrics.registry.metrics();
-    expect(text).toContain('x402_facilitator_settle_total{result="scan_busy"} 1');
-    expect(text).not.toContain('x402_facilitator_settle_total{result="rate_limited"}');
+    expect(text).toContain('x402_facilitator_settle_total{result="scan_busy",instrument="Amulet"} 1');
+    expect(text).not.toContain('x402_facilitator_settle_total{result="rate_limited"');
   });
 });
 

@@ -2,8 +2,9 @@
  * A DEPLOY MUST NOT CUT A PAYMENT IN HALF — AND MUST NOT HANG FOREVER TRYING
  * NOT TO.
  *
- * `/settle` holds a request across two ledger calls: an execute with a 45s
- * budget, then a completion poll of 20 × 600ms. So a settle that has already
+ * `/settle` holds a request across two ledger calls, an execute and then a
+ * completion wait, both inside its settle deadline (55 s by default). So a
+ * settle that has already
  * dispatched a submission can be in flight for the better part of a minute, and
  * during that window the participant may sequence it whether we are listening
  * or not.
@@ -24,9 +25,17 @@
  * to SIGKILL means no final log line and no chance to record anything.
  */
 
-/** Longer than one worst-case in-flight settle (45s execute + ~12s poll), and
- *  shorter than the 70s `stop_grace_period` the shipped composes set. */
-export const DRAIN_DEADLINE_MS = 55_000;
+/** What a settle can take past its deadline: the last completion read, the
+ *  answer and the final log line. */
+export const DRAIN_MARGIN_MS = 10_000;
+
+/** Longer than one in-flight settle, and shorter than the 80 s
+ *  `stop_grace_period` the shipped composes set (the deadline is at most 60 s). */
+export function drainDeadlineMs(settleDeadlineMs: number): number {
+  return settleDeadlineMs + DRAIN_MARGIN_MS;
+}
+
+export const DRAIN_DEADLINE_MS = drainDeadlineMs(55_000);
 
 export interface ShutdownDeps {
   /** Usually `app.close()`. */
